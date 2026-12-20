@@ -64,14 +64,43 @@ def build(source):
     source = verify(source)
     env = os.environ.copy()
     env["MOZCONFIG"] = str(ROOT / "mozconfig")
+    # Keep Mozilla build state within the project's ignored workspace by default.
+    env.setdefault("MOZBUILD_STATE_PATH", str(ROOT / "_work" / "mozbuild"))
     print("Сборка исходного Firefox без брендинга NexoraBrowser.", flush=True)
     command([str(source / "mach"), "build"], cwd=source, env=env)
     print("Сборка завершена. Проверка запуска и сайтов выполняется отдельно.")
 
 
+def latest_esr(refs):
+    candidates = []
+    for line in refs.splitlines():
+        fields = line.split()
+        if len(fields) != 2 or not re.fullmatch(r"[0-9a-f]{40}", fields[0]):
+            continue
+        match = re.fullmatch(r"refs/tags/(FIREFOX_(\d+)_(\d+)_(\d+)esr_RELEASE)", fields[1])
+        if match:
+            candidates.append((tuple(int(v) for v in match.groups()[1:]), match.group(1), fields[0]))
+    if not candidates:
+        raise ValueError("Метки ESR не найдены")
+    return max(candidates)
+
+
+def check_updates():
+    data = upstream()
+    refs = command(["git", "ls-remote", "--tags", "--refs", data["repository"],
+                    "refs/tags/FIREFOX_*esr_RELEASE"], capture=True)
+    _, tag, commit = latest_esr(refs)
+    print(f"Закреплено: {data['ref']} ({data['commit']})")
+    print(f"Наибольшая метка ESR в репозитории: {tag} ({commit})")
+    if tag == data["ref"] and commit == data["commit"]:
+        print("Метки совпадают. Дополнительно проверьте бюллетени безопасности Mozilla.")
+    else:
+        print("Метки отличаются. Проверьте поддержку ESR и бюллетени Mozilla; автоматического обновления нет.")
+
+
 def doctor():
     print(f"Python: {sys.version.split()[0]}")
-    for name in ("git", "python3", "cargo", "rustc", "clang", "make", "pkg-config"):
+    for name in ("git", "python3", "cargo", "rustc", "clang", "llvm-objdump", "make", "pkg-config"):
         print(f"{name}: {shutil.which(name) or 'не найден'}")
     usage = shutil.disk_usage(ROOT)
     print(f"Свободно на диске проекта: {usage.free / (1024 ** 3):.1f} ГиБ")
@@ -81,13 +110,15 @@ def doctor():
 
 def main():
     parser = argparse.ArgumentParser(description="Подготовка экспериментальной сборки Gecko")
-    parser.add_argument("action", choices=("doctor", "prepare", "build"))
+    parser.add_argument("action", choices=("doctor", "prepare", "build", "check-updates"))
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE,
                         help="каталог исходников Firefox (prepare создаёт только новый каталог)")
     args = parser.parse_args()
     try:
         if args.action == "doctor":
             doctor()
+        elif args.action == "check-updates":
+            check_updates()
         elif args.action == "prepare":
             prepare(args.source)
         else:
