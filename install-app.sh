@@ -2,7 +2,20 @@
 set -eu
 cd "$(dirname "$0")"
 cargo build --release
-install -Dm755 target/release/nexora-rec "$HOME/Nexora/Bin/nexora-rec"
+# Install beside the destination, then rename over it. Linux forbids writing
+# into a running executable, but replacing its directory entry is safe.
+bin_dir="$HOME/Nexora/Bin"
+destination="$bin_dir/nexora-rec"
+mkdir -p "$bin_dir"
+if [ -L "$destination" ] || [ -d "$destination" ]; then
+    printf '%s\n' 'Не удалось установить NexoraRec: путь назначения является ссылкой или папкой. Проверьте его вручную.' >&2
+    exit 1
+fi
+temporary=$(mktemp "$bin_dir/.nexora-rec.XXXXXXXX")
+trap 'rm -f -- "$temporary"' EXIT HUP INT TERM
+install -m755 target/release/nexora-rec "$temporary"
+mv -f -- "$temporary" "$destination"
+trap - EXIT HUP INT TERM
 data_home=${XDG_DATA_HOME:-"$HOME/.local/share"}
 install -Dm644 assets/nexora-rec.svg "$data_home/icons/hicolor/scalable/apps/nexora-rec.svg"
 mkdir -p "$data_home/applications"

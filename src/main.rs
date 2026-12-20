@@ -137,7 +137,7 @@ impl RecordingRequest {
         let output = if self.stream { PathBuf::new() } else {
             reserve_recording_path(&self.directory, if self.mode == Mode::Audio { "mka" } else if self.mp4 { "mp4" } else { "mkv" })?
         };
-        let mut child = None; let mut capture_child = None; let mut portal_preview = None; let mut portal_status = None;
+        let child; let mut capture_child = None; let mut portal_preview = None; let mut portal_status = None;
         let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
         if self.mode != Mode::Audio && wayland {
             if self.wayland_legacy {
