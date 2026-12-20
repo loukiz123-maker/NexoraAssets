@@ -69,6 +69,49 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(args[-1], "https://example.com/")
             self.assertTrue(Path(args[2]).is_dir())
 
+    def test_headless_uses_local_page_and_checks_png(self):
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            binary = source / "obj-test" / "dist" / "bin" / "firefox"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!" + sys.executable + "\n" + """
+import struct, sys, urllib.request, zlib
+with urllib.request.urlopen(sys.argv[-1]) as response:
+    assert b'Gecko local test' in response.read()
+out = sys.argv[sys.argv.index('--screenshot') + 1]
+def chunk(name, data):
+    return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
+header = struct.pack('>IIBBBBB', 800, 600, 8, 2, 0, 0, 0)
+row = b'\\x00' + b'\\xff\\xff\\xff' * 800
+with open(out, 'wb') as image:
+    image.write(b'\\x89PNG\\r\\n\\x1a\\n' + chunk(b'IHDR', header) + chunk(b'IDAT', zlib.compress(row * 600)) + chunk(b'IEND', b''))
+""")
+            binary.chmod(0o755)
+            with mock.patch.object(nexora, "ROOT", root), \
+                 mock.patch.object(nexora, "verify", return_value=source):
+                nexora.headless_test(source)
+            screenshots = list((root / "_work" / "test-profiles").glob("*/local-test.png"))
+            self.assertEqual(len(screenshots), 1)
+            data = screenshots[0].read_bytes()
+            screenshots[0].write_bytes(data[:-1])
+            with self.assertRaises(ValueError):
+                nexora.validate_png(screenshots[0])
+
+    def test_headless_rejects_no_page_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            binary = source / "obj-test" / "dist" / "bin" / "firefox"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            with mock.patch.object(nexora, "ROOT", root), \
+                 mock.patch.object(nexora, "verify", return_value=source):
+                with self.assertRaisesRegex(ValueError, "не запросил"):
+                    nexora.headless_test(source)
+
     def test_smoke_refuses_unsafe_url_and_outside_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
