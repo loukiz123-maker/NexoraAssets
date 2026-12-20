@@ -132,7 +132,17 @@ class Capture:
         def element(factory, name=None, **properties):
             item = Gst.ElementFactory.make(factory, name)
             if item is None:
-                raise RuntimeError("Не найден компонент GStreamer: " + factory)
+                packages = {
+                    "matroskamux": "gst-plugins-good", "mp4mux": "gst-plugins-good",
+                    "pipewiresrc": "gst-plugin-pipewire", "x264enc": "gst-plugins-ugly",
+                    "h264parse": "gst-plugins-bad", "aacparse": "gst-plugins-bad",
+                    "avenc_aac": "gst-libav", "pulsesrc": "gst-plugins-good",
+                    "videorate": "gst-plugins-base", "videoscale": "gst-plugins-base",
+                    "videoconvert": "gst-plugins-base", "appsink": "gst-plugins-base",
+                }
+                package = packages.get(factory)
+                hint = ". Установите пакет {} и перезапустите программу.".format(package) if package else ". Проверьте установку GStreamer."
+                raise RuntimeError("Не найден компонент GStreamer: " + factory + hint)
             for name, value in properties.items():
                 item.set_property(name.replace("_", "-"), value)
             self.pipeline.add(item)
@@ -150,21 +160,22 @@ class Capture:
         src = element("pipewiresrc", path=str(node_id), fd=self.fd, do_timestamp=True)
         tee = element("tee")
         link(src, tee)
-        mux = element("mp4mux" if self.args.mp4 else "matroskamux")
-        sink = element("filesink", location=self.args.output, sync=False)
-        link(mux, sink)
+        if not self.args.preview_only:
+            mux = element("mp4mux" if self.args.mp4 else "matroskamux")
+            sink = element("filesink", location=self.args.output, sync=False)
+            link(mux, sink)
 
-        rate = element("videorate", drop_only=True)
-        caps = "video/x-raw,framerate={}/1".format(self.args.fps)
-        if self.args.height:
-            caps += ",width={},height={}".format(self.args.height * 16 // 9, self.args.height)
-        target = element("capsfilter", caps=Gst.Caps.from_string(caps))
-        encoder = element("x264enc", bitrate=self.args.bitrate, key_int_max=self.args.fps * 2)
-        Gst.util_set_object_arg(encoder, "speed-preset", "ultrafast")
-        Gst.util_set_object_arg(encoder, "tune", "zerolatency")
-        parser = element("h264parse")
-        link(tee, capped_queue(8), element("videoconvert"), element("videoscale", add_borders=True), rate, target, encoder, parser, mux)
-        parser.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.video_buffer)
+            rate = element("videorate", drop_only=True)
+            caps = "video/x-raw,framerate={}/1".format(self.args.fps)
+            if self.args.height:
+                caps += ",width={},height={}".format(self.args.height * 16 // 9, self.args.height)
+            target = element("capsfilter", caps=Gst.Caps.from_string(caps))
+            encoder = element("x264enc", bitrate=self.args.bitrate, key_int_max=self.args.fps * 2)
+            Gst.util_set_object_arg(encoder, "speed-preset", "ultrafast")
+            Gst.util_set_object_arg(encoder, "tune", "zerolatency")
+            parser = element("h264parse")
+            link(tee, capped_queue(8), element("videoconvert"), element("videoscale", add_borders=True), rate, target, encoder, parser, mux)
+            parser.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.video_buffer)
 
         if not self.args.no_preview:
             preview_rate = element("videorate", drop_only=True)
@@ -172,12 +183,13 @@ class Capture:
                 "video/x-raw,format=RGBA,width=640,height=360,framerate=10/1"))
             appsink = element("appsink", emit_signals=True, max_buffers=1, drop=True, sync=False)
             appsink.connect("new-sample", self.preview_sample)
-            link(tee, capped_queue(1), element("videoconvert"), element("videoscale"),
-                 preview_rate, preview_caps, appsink)
+            # Drop excess frames before scaling/conversion so preview work stays bounded.
+            link(tee, capped_queue(1), preview_rate, element("videoscale"),
+                 element("videoconvert"), preview_caps, appsink)
 
         inputs = [("desktop", self.args.desktop, self.args.desktop_volume), ("mic", self.args.mic, self.args.mic_volume)]
         inputs = [(kind, name, volume) for kind, name, volume in inputs if name]
-        if inputs:
+        if inputs and not self.args.preview_only:
             mixer = element("audiomixer")
             for kind, source, volume in inputs:
                 audio_caps = element("capsfilter", caps=Gst.Caps.from_string(
@@ -305,7 +317,8 @@ class Capture:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--output")
+    parser.add_argument("--preview-only", action="store_true")
     parser.add_argument("--no-preview", action="store_true")
     parser.add_argument("--mp4", action="store_true")
     parser.add_argument("--fps", type=int, choices=[30, 60], default=60)
@@ -316,6 +329,10 @@ def main():
     parser.add_argument("--desktop-volume", type=float, default=1.0)
     parser.add_argument("--mic-volume", type=float, default=1.0)
     args = parser.parse_args()
+    if not args.preview_only and not args.output:
+        parser.error("для записи требуется путь --output")
+    if args.preview_only and args.no_preview:
+        parser.error("режим предпросмотра нельзя использовать с --no-preview")
     try:
         return Capture(args).start()
     except Exception as exc:

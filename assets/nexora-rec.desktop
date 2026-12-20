@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=NexoraRec
+GenericName=Screen Recorder
+GenericName[ru]=Запись экрана
+Comment=Запись экрана и звука
+Exec=nexora-rec
+Icon=nexora-rec
+StartupWMClass=nexora-rec
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+Keywords=screen;recording;capture;запись;экран;
