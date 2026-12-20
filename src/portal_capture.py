@@ -366,22 +366,38 @@ class Capture:
         self.loop.quit()
 
     def cleanup(self):
+        # Cleanup is best-effort and idempotent: a single failed operation must
+        # not hide the original capture error or leak the remaining resources.
         if self.pipeline is not None:
-            self.pipeline.set_state(Gst.State.NULL)
-        if self.request_subscription is not None:
-            self.bus.signal_unsubscribe(self.request_subscription)
-        if self.session_subscription is not None:
-            self.bus.signal_unsubscribe(self.session_subscription)
-        for path, interface in [(self.request, "org.freedesktop.portal.Request"),
-                                (self.session, "org.freedesktop.portal.Session")]:
+            pipeline, self.pipeline = self.pipeline, None
+            try:
+                pipeline.set_state(Gst.State.NULL)
+            except Exception as exc:
+                message("Не удалось остановить конвейер GStreamer: " + str(exc))
+        for attribute in ("request_subscription", "session_subscription"):
+            subscription = getattr(self, attribute)
+            setattr(self, attribute, None)
+            if subscription is not None:
+                try:
+                    self.bus.signal_unsubscribe(subscription)
+                except Exception as exc:
+                    message("Не удалось отменить подписку портала: " + str(exc))
+        for attribute, interface in (("request", "org.freedesktop.portal.Request"),
+                                     ("session", "org.freedesktop.portal.Session")):
+            path = getattr(self, attribute)
+            setattr(self, attribute, None)
             if path:
                 try:
                     self.bus.call_sync("org.freedesktop.portal.Desktop", path, interface,
                                        "Close", None, None, Gio.DBusCallFlags.NONE, 1000, None)
                 except Exception:
-                    pass
+                    pass  # Already closed or portal has disappeared.
         if self.fd is not None:
-            os.close(self.fd)
+            fd, self.fd = self.fd, None
+            try:
+                os.close(fd)
+            except OSError as exc:
+                message("Не удалось закрыть дескриптор PipeWire: " + str(exc))
 
 
 def main():

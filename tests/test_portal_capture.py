@@ -62,7 +62,7 @@ class PortalPipelineTests(unittest.TestCase):
             PadProbeType=types.SimpleNamespace(BUFFER=1),
             PadProbeReturn=types.SimpleNamespace(OK="ok", DROP="drop"),
             MessageType=types.SimpleNamespace(ERROR=1, ELEMENT=2, EOS=3),
-            State=types.SimpleNamespace(PLAYING=1),
+            State=types.SimpleNamespace(PLAYING=1, NULL=0),
             StateChangeReturn=types.SimpleNamespace(FAILURE="failed"),
             util_set_object_arg=lambda *_args: None,
         )
@@ -222,6 +222,27 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         capture.session_closed()
         self.assertEqual(capture.result, 1)
         capture.loop.quit.assert_called_once()
+
+    def test_cleanup_continues_after_individual_failures_and_is_idempotent(self):
+        capture = self.capture(False)
+        capture.pipeline = types.SimpleNamespace(set_state=mock.Mock(side_effect=RuntimeError("ошибка остановки")))
+        capture.request_subscription, capture.session_subscription = 10, 20
+        capture.request, capture.session = "/request", "/session"
+        capture.fd = 123
+        capture.bus = types.SimpleNamespace(
+            signal_unsubscribe=mock.Mock(side_effect=[RuntimeError("отключено"), None]),
+            call_sync=mock.Mock(side_effect=[RuntimeError("уже закрыт"), None]))
+        self.module.Gio.DBusCallFlags = types.SimpleNamespace(NONE=0)
+        with mock.patch.object(self.module.os, "close") as close_fd, mock.patch.object(self.module, "message"):
+            capture.cleanup()
+            capture.cleanup()
+        close_fd.assert_called_once_with(123)
+        self.assertEqual(capture.bus.signal_unsubscribe.call_count, 2)
+        self.assertEqual(capture.bus.call_sync.call_count, 2)
+        self.assertIsNone(capture.pipeline)
+        self.assertIsNone(capture.fd)
+        self.assertIsNone(capture.session)
+        self.assertIsNone(capture.request)
 
     def test_storage_warning_does_not_change_files(self):
         with mock.patch.object(self.module.shutil, "disk_usage", return_value=types.SimpleNamespace(free=1024)):
