@@ -1,0 +1,2 @@
+# Mozilla's default desktop browser configuration, without disabling security.
+ac_add_options --enable-application=browser

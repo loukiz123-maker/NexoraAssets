@@ -1,7 +1,0 @@
-[package]
-name = "nexora-assets"
-version = "0.1.0"
-edition = "2021"
-description = "Локальная библиотека материалов для монтажа"
-
-[dependencies]
