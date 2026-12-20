@@ -90,7 +90,7 @@ class PortalPipelineTests(unittest.TestCase):
         capture.fd = 3
         capture.args = types.SimpleNamespace(preview_only=preview_only, no_preview=False, mp4=False,
             output="file.mkv", fps=30, height=0, bitrate=4000, desktop="", mic="",
-            desktop_volume=1.0, mic_volume=1.0)
+            desktop_volume=1.0, mic_volume=1.0, low_memory=False)
         return capture
 
     def test_preview_does_not_require_recording_plugins(self):
@@ -113,6 +113,17 @@ class PortalPipelineTests(unittest.TestCase):
         self.assertEqual([q.properties["max-size-buffers"] for q in queues], [2, 1])
         self.assertTrue(all(q.properties["max-size-bytes"] == 16 * 1024 * 1024 for q in queues))
         self.assertTrue(all(q.properties["leaky"] == 2 for q in queues))
+
+    def test_low_memory_mode_limits_x264_threads_only_when_requested(self):
+        capture = self.capture(False)
+        capture.args.low_memory = True
+        capture.create_pipeline(5)
+        encoder = next(element for element in self.elements if element.kind == "x264enc")
+        self.assertEqual(encoder.properties["threads"], 4)
+        self.elements.clear()
+        self.capture(False).create_pipeline(5)
+        encoder = next(element for element in self.elements if element.kind == "x264enc")
+        self.assertNotIn("threads", encoder.properties)
 
     def test_preview_throttle_drops_only_preview_buffers(self):
         capture = self.capture(True)

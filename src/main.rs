@@ -17,7 +17,7 @@ struct App {
     child: Option<Child>, capture_child: Option<Child>, started: Option<Instant>, output: Option<PathBuf>,
     portal_status: Option<Arc<PortalStatus>>, preview_frames: u64, preview_fps: f32, preview_fps_at: Instant,
     status: String, last_error: String, directory: PathBuf, directory_input: String, stream: bool, url: String, key: String,
-    target_fps: u32, output_height: u32, bitrate: u32, mp4: bool,
+    target_fps: u32, output_height: u32, bitrate: u32, mp4: bool, low_memory: bool,
     paused: Option<Instant>, paused_total: Duration,
     preview: Option<Preview>, preview_retiring: Option<thread::JoinHandle<()>>, replay_retiring: Option<thread::JoinHandle<()>>, preview_texture: Option<egui::TextureHandle>, preview_error: String,
     meters: [Option<Meter>; 2], retired_meters: [Option<thread::JoinHandle<()>>; 2], meter_names: [String; 2],
@@ -105,7 +105,7 @@ fn encoder(cancel: &AtomicBool) -> &'static str {
 struct RecordingRequest {
     mode: Mode, sources: Vec<String>, desktop: usize, mic: usize, desktop_on: bool, mic_on: bool,
     denoise: bool, desktop_volume: f32, mic_volume: f32, directory: PathBuf, stream: bool, url: String, key: String,
-    target_fps: u32, output_height: u32, bitrate: u32, mp4: bool,
+    target_fps: u32, output_height: u32, bitrate: u32, mp4: bool, low_memory: bool,
     preview_enabled: bool, wayland_legacy: bool, cancel: Arc<AtomicBool>,
 }
 struct GalleryResult { directory: PathBuf, before: Option<PathBuf>, files: Vec<PathBuf>, truncated: bool }
@@ -154,7 +154,7 @@ impl RecordingRequest {
                 if self.denoise && self.mic_on { return Err("Шумоподавление пока недоступно в записи через портал. Отключите его перед началом записи.".into()); }
                 let desktop = if self.desktop_on { Some((self.sources.get(self.desktop).ok_or("Источник системного звука не найден")?.as_str(), self.desktop_volume)) } else { None };
                 let mic = if self.mic_on { Some((self.sources.get(self.mic).ok_or("Источник микрофона не найден")?.as_str(), self.mic_volume)) } else { None };
-                let (process, preview, status) = start_portal_recording(&output, desktop, mic, &self.directory, self.preview_enabled, self.target_fps, self.output_height, self.bitrate, self.mp4)?;
+                let (process, preview, status) = start_portal_recording(&output, desktop, mic, &self.directory, self.preview_enabled, self.target_fps, self.output_height, self.bitrate, self.mp4, self.low_memory)?;
                 child = Some(process); portal_preview = Some(preview); portal_status = Some(status);
             }
         } else {
@@ -267,7 +267,7 @@ impl Default for App {
             preview, preview_retiring: None, replay_retiring: None, preview_texture: None, preview_error, paused: None, paused_total: Duration::ZERO,
             meters: [None, None], retired_meters: [None, None], meter_names: [String::new(), String::new()], replay: None, replay_seconds: 30,
             replay_result: Arc::new(Mutex::new(None)), update_available, update_result: Arc::new(Mutex::new(None)), updating: false, source_dir,
-            mode: initial_mode, scenes, scene_index, scene_name: initial_name, scene_path, scene_last_saved, scene_candidate: String::new(), scene_changed_at: Instant::now(), scene_save_worker: None, scene_error, restore_scene, confirm_delete_scene: false, sources, desktop, mic, desktop_valid: false, mic_valid: false, capture_child: None, portal_status: None, preview_frames: 0, preview_fps: 0., preview_fps_at: Instant::now(), desktop_on: true, mic_on: false, denoise: false, desktop_volume: 1., mic_volume: 1., child: None, started: None, output: None, status: "Готово к работе".into(), last_error: String::new(), directory: home().join("Nexora/Media/Recordings"), directory_input: home().join("Nexora/Media/Recordings").to_string_lossy().into_owned(), target_fps: 60, output_height: 0, bitrate: 8000, mp4: false, stream: false, url: String::new(), key: String::new() }
+            mode: initial_mode, scenes, scene_index, scene_name: initial_name, scene_path, scene_last_saved, scene_candidate: String::new(), scene_changed_at: Instant::now(), scene_save_worker: None, scene_error, restore_scene, confirm_delete_scene: false, sources, desktop, mic, desktop_valid: false, mic_valid: false, capture_child: None, portal_status: None, preview_frames: 0, preview_fps: 0., preview_fps_at: Instant::now(), desktop_on: true, mic_on: false, denoise: false, desktop_volume: 1., mic_volume: 1., child: None, started: None, output: None, status: "Готово к работе".into(), last_error: String::new(), directory: home().join("Nexora/Media/Recordings"), directory_input: home().join("Nexora/Media/Recordings").to_string_lossy().into_owned(), target_fps: 60, output_height: 0, bitrate: 8000, mp4: false, low_memory: false, stream: false, url: String::new(), key: String::new() }
     }
 }
 impl App {
@@ -337,7 +337,7 @@ impl App {
         self.last_error.clear();
         let request = RecordingRequest { mode: self.mode, sources: self.sources.clone(), desktop: self.desktop, mic: self.mic,
             desktop_on: self.desktop_on, mic_on: self.mic_on, denoise: self.denoise, desktop_volume: self.desktop_volume, mic_volume: self.mic_volume,
-            directory: self.directory.clone(), stream: self.stream, url: self.url.clone(), key: self.key.clone(), target_fps: self.target_fps, output_height: self.output_height, bitrate: self.bitrate, mp4: self.mp4, preview_enabled: self.preview_enabled, wayland_legacy: self.wayland_legacy, cancel: self.shutdown.clone() };
+            directory: self.directory.clone(), stream: self.stream, url: self.url.clone(), key: self.key.clone(), target_fps: self.target_fps, output_height: self.output_height, bitrate: self.bitrate, mp4: self.mp4, low_memory: self.low_memory, preview_enabled: self.preview_enabled, wayland_legacy: self.wayland_legacy, cancel: self.shutdown.clone() };
         let (tx, rx) = mpsc::sync_channel(1); self.start_task = Some(rx); self.status = "Подготовка записи…".into();
         self.start_worker = Some(thread::spawn(move || { let _ = tx.send(request.launch()); }));
     }
@@ -514,7 +514,7 @@ impl eframe::App for App {
             Err(mpsc::TryRecvError::Empty) => {}
         }
     }
-    if self.gallery_task.is_none() && self.gallery_refresh.elapsed() >= Duration::from_secs(10) {
+    if self.gallery_open && self.gallery_task.is_none() && self.gallery_refresh.elapsed() >= Duration::from_secs(10) {
         self.gallery_refresh = Instant::now();
         let (tx, rx) = mpsc::sync_channel(1); let dir = self.directory.clone(); let before = self.gallery_before.clone();
         self.gallery_task = Some(rx);
@@ -542,7 +542,11 @@ impl eframe::App for App {
         if self.retired_meters[index].as_ref().map_or(false, |worker| worker.is_finished()) {
             if let Some(worker) = self.retired_meters[index].take() { let _ = worker.join(); }
         }
-        let name = if enabled && self.meters_enabled && self.portal_status.is_none() { self.sources.get(selected).cloned().unwrap_or_default() } else { String::new() };
+        // The portal pipeline provides levels itself. Avoid retaining separate
+        // FFmpeg meter processes while its capture is starting or finalizing.
+        let portal_transition = env::var_os("WAYLAND_DISPLAY").is_some() && !self.wayland_legacy && self.mode != Mode::Audio
+            && (self.pending_recording || self.start_task.is_some() || self.portal_status.is_some() || self.finalizer.is_some());
+        let name = if enabled && self.meters_enabled && self.portal_status.is_none() && !portal_transition { self.sources.get(selected).cloned().unwrap_or_default() } else { String::new() };
         let exited = self.meters[index].as_mut().map_or(false, |meter| matches!(meter.child.try_wait(), Ok(Some(_))));
         if exited { self.stop_meter(index); }
         if !self.updating && self.meter_names[index] != name {
@@ -704,6 +708,10 @@ impl eframe::App for App {
                 ui.label("Качество: видеобитрейт");
                 egui::ComboBox::from_id_source("bitrate").selected_text(format!("{} Мбит/с", self.bitrate / 1000)).show_ui(ui, |ui| { ui.selectable_value(&mut self.bitrate, 4000, "4 Мбит/с"); ui.selectable_value(&mut self.bitrate, 8000, "8 Мбит/с"); ui.selectable_value(&mut self.bitrate, 16000, "16 Мбит/с"); });
                 ui.horizontal(|ui| { ui.label("Формат"); ui.selectable_value(&mut self.mp4, false, "MKV"); ui.selectable_value(&mut self.mp4, true, "MP4"); });
+                ui.add_enabled_ui(wayland && !self.wayland_legacy && self.mode != Mode::Audio, |ui| {
+                    ui.checkbox(&mut self.low_memory, "Меньше памяти при записи через портал");
+                    if self.low_memory { ui.small("Не более 4 потоков кодировщика x264. Экономия зависит от системы; FPS может снизиться."); }
+                });
                 ui.label("Папка записей"); ui.text_edit_singleline(&mut self.directory_input);
                 if ui.button("Применить папку").clicked() {
                     let path = PathBuf::from(self.directory_input.trim());
@@ -1525,12 +1533,13 @@ mod tests {
 
 // The portal helper runs one GStreamer pipeline and sends bounded RGBA preview
 // frames over stdout. Its PipeWire descriptor stays in that process.
-fn start_portal_recording(output: &Path, desktop: Option<(&str, f32)>, mic: Option<(&str, f32)>, logdir: &Path, preview_enabled: bool, fps: u32, height: u32, bitrate: u32, mp4: bool) -> Result<(Child, Preview, Arc<PortalStatus>), String> {
+fn start_portal_recording(output: &Path, desktop: Option<(&str, f32)>, mic: Option<(&str, f32)>, logdir: &Path, preview_enabled: bool, fps: u32, height: u32, bitrate: u32, mp4: bool, low_memory: bool) -> Result<(Child, Preview, Arc<PortalStatus>), String> {
     if !exists("python3") { return Err("Для захвата через портал нужны python3, python-gobject и плагины GStreamer/PipeWire.".into()); }
     let mut cmd = Command::new("python3");
     cmd.args(["-u", "-c", include_str!("portal_capture.py"), "--output"]).arg(output);
     cmd.args(["--fps", &fps.to_string(), "--height", &height.to_string(), "--bitrate", &bitrate.to_string()]);
     if mp4 { cmd.arg("--mp4"); }
+    if low_memory { cmd.arg("--low-memory"); }
     if !preview_enabled { cmd.arg("--no-preview"); }
     if let Some((source, volume)) = desktop { cmd.args(["--desktop", source, "--desktop-volume", &volume.to_string()]); }
     if let Some((source, volume)) = mic { cmd.args(["--mic", source, "--mic-volume", &volume.to_string()]); }

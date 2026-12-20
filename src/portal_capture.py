@@ -218,6 +218,11 @@ class Capture:
                 caps += ",width={},height={}".format(self.args.height * 16 // 9, self.args.height)
             target = element("capsfilter", caps=Gst.Caps.from_string(caps))
             encoder = element("x264enc", bitrate=self.args.bitrate, key_int_max=self.args.fps * 2)
+            if self.args.low_memory:
+                # Keep x264 from scaling its worker count with large CPU counts.
+                # This can reduce parallelism and therefore FPS; it is opt-in.
+                encoder.set_property("threads", 4)
+                message("NEXORA_STAGE:Режим экономии памяти: до 4 потоков x264; FPS может снизиться.")
             Gst.util_set_object_arg(encoder, "speed-preset", "ultrafast")
             Gst.util_set_object_arg(encoder, "tune", "zerolatency")
             parser = element("h264parse")
@@ -405,6 +410,7 @@ def main():
     parser.add_argument("--output")
     parser.add_argument("--preview-only", action="store_true")
     parser.add_argument("--no-preview", action="store_true")
+    parser.add_argument("--low-memory", action="store_true")
     parser.add_argument("--mp4", action="store_true")
     parser.add_argument("--fps", type=int, choices=[30, 60], default=60)
     parser.add_argument("--height", type=int, choices=[0, 720, 1080, 2160], default=0)
