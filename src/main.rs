@@ -657,23 +657,44 @@ impl eframe::App for App {
             ui.colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("ИСТОЧНИКИ").strong().size(13.));
             egui::ScrollArea::vertical().id_source("source_controls").max_height(ui.available_height()).show(ui, |ui| {
                 ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() && !self.updating, |ui| {
-            ui.heading("Источник изображения");
-            if ui.checkbox(&mut self.preview_enabled, "Показывать предпросмотр").changed() {
-                if self.preview_enabled {
-                    if env::var_os("WAYLAND_DISPLAY").is_none() { self.start_preview(); }
-                } else { self.stop_preview(); }
-            }
             let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
-            ui.selectable_value(&mut self.mode, Mode::Screen, if wayland && !self.wayland_legacy { "Экран или окно (портал)" } else { "Весь экран" });
-            ui.add_enabled_ui(!wayland, |ui| { ui.selectable_value(&mut self.mode, Mode::Region, "Область (X11)"); });
-            ui.add_enabled_ui(env::var_os("WAYLAND_DISPLAY").is_none(), |ui| {
-                ui.selectable_value(&mut self.mode, Mode::Camera, "Экран и веб-камера (X11)");
+            ui.label(egui::RichText::new("Источник").strong());
+            let mode_label = match self.mode {
+                Mode::Screen => if wayland && !self.wayland_legacy { "Экран или окно" } else { "Весь экран" },
+                Mode::Region => "Область (X11)",
+                Mode::Camera => "Экран и веб-камера (X11)",
+                Mode::Audio => "Только звук",
+            };
+            egui::ComboBox::from_id_source("capture_mode").selected_text(mode_label).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.mode, Mode::Screen, if wayland && !self.wayland_legacy { "Экран или окно" } else { "Весь экран" });
+                if !wayland {
+                    ui.selectable_value(&mut self.mode, Mode::Region, "Область (X11)");
+                    ui.selectable_value(&mut self.mode, Mode::Camera, "Экран и веб-камера (X11)");
+                }
+                ui.selectable_value(&mut self.mode, Mode::Audio, "Только звук");
             });
-            ui.selectable_value(&mut self.mode, Mode::Audio, "Только звук");
-            if wayland && !self.wayland_legacy { ui.small("Экран или окно выбираются в системном диалоге портала. Камера и область здесь пока не поддерживаются."); }
-            else if wayland { ui.small("Режим совместимости использует wf-recorder и обычно не работает в KDE Plasma."); }
-            else { ui.small("Произвольная композиция источников пока не поддерживается."); }
-            if env::var_os("WAYLAND_DISPLAY").is_some() { ui.checkbox(&mut self.wayland_legacy, "Совместимость: wf-recorder (не KDE)"); }
+            if wayland && matches!(self.mode, Mode::Region | Mode::Camera) {
+                ui.colored_label(egui::Color32::YELLOW, "Этот источник доступен только в X11. Выберите экран или окно.");
+            }
+            if !self.preview_error.is_empty() {
+                ui.colored_label(egui::Color32::YELLOW, format!("Предпросмотр: {}", self.preview_error));
+            }
+            egui::CollapsingHeader::new("Предпросмотр и совместимость").show(ui, |ui| {
+                if ui.checkbox(&mut self.preview_enabled, "Показывать предпросмотр").changed() {
+                    if self.preview_enabled {
+                        if !wayland { self.start_preview(); }
+                    } else { self.stop_preview(); }
+                }
+                if wayland {
+                    ui.small("Отдельный просмотр запрашивает разрешение. При начале записи экран может потребоваться выбрать снова.");
+                    let ready = self.preview.is_none() && self.preview_task.is_none() && self.preview_worker.is_none() && self.preview_retiring.is_none();
+                    if ui.add_enabled(ready, egui::Button::new("Открыть предпросмотр")).clicked() {
+                        self.preview_enabled = true; self.preview_error.clear(); self.start_preview();
+                    }
+                    ui.checkbox(&mut self.wayland_legacy, "Совместимость: wf-recorder (не KDE)");
+                    if self.wayland_legacy { ui.small("Этот режим обычно не работает в KDE Plasma."); }
+                } else { ui.small("Произвольная композиция источников пока не поддерживается."); }
+            });
             egui::CollapsingHeader::new("Настройки записи").show(ui, |ui| {
                 ui.label("Разрешение");
                 egui::ComboBox::from_id_source("resolution").selected_text(match self.output_height { 720 => "1280 × 720", 1080 => "1920 × 1080", 2160 => "3840 × 2160", _ => "Исходное" }).show_ui(ui, |ui| {
@@ -832,12 +853,13 @@ impl eframe::App for App {
                 if let Some(texture) = &self.preview_texture {
                     ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(canvas_width, canvas_height)));
                 } else {
-                    ui.add_space((canvas_height * 0.25).max(8.));
+                    ui.add_space((canvas_height * 0.45).max(8.));
                     ui.vertical_centered(|ui| {
-                        ui.heading("Предпросмотр экрана");
-                        ui.add_space(8.);
-                        ui.label(if !self.preview_error.is_empty() { &self.preview_error } else if !self.preview_enabled { "Предпросмотр выключен" } else if env::var_os("WAYLAND_DISPLAY").is_some() && self.child.is_none() && self.start_task.is_none() { "Предпросмотр появится во время записи. Для отдельного просмотра потребуется разрешение." } else { "Ожидание изображения и разрешения портала…" });
-                        if self.preview.is_none() && self.preview_task.is_none() && self.child.is_none() && self.start_task.is_none() && !self.pending_recording && ui.button("Открыть отдельный предпросмотр").clicked() { self.preview_enabled = true; self.preview_error.clear(); self.start_preview(); }
+                        let hint = if self.mode == Mode::Audio { "Режим записи звука" }
+                            else if !self.preview_enabled { "Предпросмотр выключен" }
+                            else if self.child.is_some() || self.preview.is_some() || self.preview_task.is_some() || self.start_task.is_some() { "Ожидание изображения…" }
+                            else { "Изображение появится во время записи" };
+                        ui.label(egui::RichText::new(hint).color(egui::Color32::from_rgb(145, 155, 173)));
                     });
                 }
             });
@@ -1041,7 +1063,7 @@ fn meter_ui(ui: &mut egui::Ui, meter: Option<&Meter>, volume: f32, portal_peak: 
         else { ui.small("Индикатор недоступен"); return; };
     let db = if amplitude > 0.00001 { 20. * amplitude.log10() } else { -100. };
     let fraction = ((db + 60.) / 60.).clamp(0., 1.);
-    let color = if db > -3. { egui::Color32::RED } else if db > -12. { egui::Color32::YELLOW } else { egui::Color32::GREEN };
+    let color = if fraction == 0. { egui::Color32::from_rgb(77, 85, 100) } else if db > -3. { egui::Color32::RED } else if db > -12. { egui::Color32::YELLOW } else { egui::Color32::GREEN };
     ui.add(egui::ProgressBar::new(fraction).fill(color).text(format!("{db:.0} дБ")));
 }
 struct Replay { child: Child, capture: Option<Child>, dir: PathBuf, lock: Arc<Mutex<()>>, export: Option<thread::JoinHandle<()>>, cancel: Arc<AtomicBool> }
