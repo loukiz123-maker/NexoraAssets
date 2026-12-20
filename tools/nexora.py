@@ -8,6 +8,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 LOCK = ROOT / "upstream.json"
@@ -71,6 +73,29 @@ def build(source):
     print("Сборка завершена. Проверка запуска и сайтов выполняется отдельно.")
 
 
+def smoke(source, url):
+    source = verify(source)
+    if url != "about:blank":
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("Для теста укажите обычный HTTP(S)-адрес без учётных данных")
+    binaries = []
+    for path in source.glob("obj-*/dist/bin/firefox"):
+        resolved = path.resolve()
+        if resolved.is_relative_to(source) and resolved.is_file() and os.access(resolved, os.X_OK):
+            binaries.append(resolved)
+    if len(binaries) != 1:
+        raise ValueError("Нужна ровно одна собранная исполняемая версия Firefox в obj-*/dist/bin; найдено: " + str(len(binaries)))
+    profiles = ROOT / "_work" / "test-profiles"
+    profiles.mkdir(parents=True, exist_ok=True, mode=0o700)
+    profile = Path(tempfile.mkdtemp(prefix="firefox-smoke-", dir=profiles)).resolve()
+    env = os.environ.copy()
+    env["MOZ_NO_REMOTE"] = "1"
+    print(f"Тестовый профиль: {profile} (не удаляется автоматически)", flush=True)
+    print("Это тест исходного Firefox, не готового NexoraBrowser.", flush=True)
+    command([str(binaries[0]), "--no-remote", "--profile", str(profile), url], cwd=source, env=env)
+
+
 def latest_esr(refs):
     candidates = []
     for line in refs.splitlines():
@@ -110,9 +135,10 @@ def doctor():
 
 def main():
     parser = argparse.ArgumentParser(description="Подготовка экспериментальной сборки Gecko")
-    parser.add_argument("action", choices=("doctor", "prepare", "build", "check-updates"))
+    parser.add_argument("action", choices=("doctor", "prepare", "build", "check-updates", "smoke"))
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE,
                         help="каталог исходников Firefox (prepare создаёт только новый каталог)")
+    parser.add_argument("--url", default="about:blank", help="HTTP(S)-адрес для ручного теста; по умолчанию пустая страница")
     args = parser.parse_args()
     try:
         if args.action == "doctor":
@@ -121,6 +147,8 @@ def main():
             check_updates()
         elif args.action == "prepare":
             prepare(args.source)
+        elif args.action == "smoke":
+            smoke(args.source, args.url)
         else:
             build(args.source)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

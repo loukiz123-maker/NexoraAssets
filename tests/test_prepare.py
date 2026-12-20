@@ -31,6 +31,64 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(cmd.call_args.kwargs["env"]["MOZBUILD_STATE_PATH"], str(ROOT / "_work" / "mozbuild"))
             self.assertEqual(cmd.call_args.args[0][-1], "build")
 
+    def test_smoke_uses_separate_profile_and_blank_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            binary = source / "obj-test" / "dist" / "bin" / "firefox"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            binary.chmod(0o755)
+            with mock.patch.object(nexora, "ROOT", root), \
+                 mock.patch.object(nexora, "verify", return_value=source), \
+                 mock.patch.object(nexora, "command") as run:
+                nexora.smoke(source, "about:blank")
+            args = run.call_args.args[0]
+            self.assertEqual(args[-1], "about:blank")
+            self.assertEqual(args[1:3], ["--no-remote", "--profile"])
+            profile = Path(args[3])
+            self.assertTrue(profile.is_dir())
+            self.assertTrue(profile.is_relative_to(root / "_work" / "test-profiles"))
+            self.assertEqual(run.call_args.kwargs["env"]["MOZ_NO_REMOTE"], "1")
+
+    def test_smoke_invokes_executable_with_test_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            binary = source / "obj-test" / "dist" / "bin" / "firefox"
+            binary.parent.mkdir(parents=True)
+            log = root / "arguments"
+            binary.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TEST_OUTPUT\"\n")
+            binary.chmod(0o755)
+            with mock.patch.object(nexora, "ROOT", root), \
+                 mock.patch.object(nexora, "verify", return_value=source), \
+                 mock.patch.dict(nexora.os.environ, {"TEST_OUTPUT": str(log)}):
+                nexora.smoke(source, "https://example.com/")
+            args = log.read_text().splitlines()
+            self.assertEqual(args[:2], ["--no-remote", "--profile"])
+            self.assertEqual(args[-1], "https://example.com/")
+            self.assertTrue(Path(args[2]).is_dir())
+
+    def test_smoke_refuses_unsafe_url_and_outside_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            binary = source / "obj-test" / "dist" / "bin" / "firefox"
+            binary.parent.mkdir(parents=True)
+            external = root / "external"
+            external.write_text("#!/bin/sh\nexit 0\n")
+            external.chmod(0o755)
+            binary.symlink_to(external)
+            with mock.patch.object(nexora, "ROOT", root), \
+                 mock.patch.object(nexora, "verify", return_value=source), \
+                 mock.patch.object(nexora, "command") as run:
+                with self.assertRaises(ValueError):
+                    nexora.smoke(source, "file:///etc/passwd")
+                with self.assertRaises(ValueError):
+                    nexora.smoke(source, "https://example.com")
+                run.assert_not_called()
+            self.assertFalse((root / "_work").exists())
+
     def test_pinned_upstream(self):
         data = nexora.upstream()
         self.assertEqual(len(data["commit"]), 40)
