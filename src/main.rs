@@ -1,4 +1,5 @@
 use eframe::egui;
+mod scene_store;
 use std::{env, fs, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}, io::{BufRead, BufReader, Read, Write}, sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering}}, thread};
 
 #[derive(PartialEq, Clone, Copy)]
@@ -10,6 +11,7 @@ struct Scene { name: String, mode: Mode, desktop_on: bool, mic_on: bool,
 
 struct App {
     mode: Mode, scenes: Vec<Scene>, scene_index: usize, scene_name: String,
+    scene_path: PathBuf, scene_last_saved: String, scene_candidate: String, scene_changed_at: Instant, scene_save_worker: Option<thread::JoinHandle<(String, Result<(), String>)>>, scene_error: Option<String>, restore_scene: bool, confirm_delete_scene: bool,
     sources: Vec<String>, desktop: usize, mic: usize, desktop_valid: bool, mic_valid: bool,
     desktop_on: bool, mic_on: bool, denoise: bool, desktop_volume: f32, mic_volume: f32,
     child: Option<Child>, capture_child: Option<Child>, started: Option<Instant>, output: Option<PathBuf>,
@@ -38,11 +40,14 @@ struct App {
 }
 
 fn home() -> PathBuf { env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")) }
-fn sources_with_cancel(cancel: &AtomicBool) -> Vec<String> {
-    command_output(Command::new("pactl").args(["list", "sources", "short"]), cancel, Duration::from_secs(10)).ok()
-        .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).lines().take(512)
-            .filter_map(|line| line.split('\t').nth(1).map(str::to_owned)).collect()).unwrap_or_default()
+fn available_audio_sources(cancel: &AtomicBool) -> Result<Vec<String>, String> {
+    let output = command_output(Command::new("pactl").args(["list", "sources", "short"]), cancel, Duration::from_secs(10))
+        .map_err(|e| format!("Не удалось проверить аудиоустройства через pactl: {e}"))?;
+    if !output.status.success() { return Err("Не удалось получить аудиоустройства. Проверьте PipeWire/PulseAudio и pactl.".into()); }
+    Ok(String::from_utf8_lossy(&output.stdout).lines().take(512)
+        .filter_map(|line| line.split('\t').nth(1).map(str::to_owned)).collect())
 }
+fn sources_with_cancel(cancel: &AtomicBool) -> Vec<String> { available_audio_sources(cancel).unwrap_or_default() }
 // Reserve a new output atomically rather than selecting an existing recording.
 fn reserve_output_path(directory: &Path, prefix: &str, extension: &str) -> Result<PathBuf, String> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -109,7 +114,7 @@ impl GalleryResult {
         self.directory == directory && self.before.as_deref() == before
     }
 }
-struct PortalStatus { ready: AtomicBool, fps_ready: AtomicBool, fps: AtomicU32, desktop_ready: AtomicBool, mic_ready: AtomicBool, desktop_peak: AtomicU32, mic_peak: AtomicU32, error: Mutex<Option<String>> }
+struct PortalStatus { ready: AtomicBool, stderr_done: AtomicBool, fps_ready: AtomicBool, fps: AtomicU32, desktop_ready: AtomicBool, mic_ready: AtomicBool, desktop_peak: AtomicU32, mic_peak: AtomicU32, error: Mutex<Option<String>> }
 struct RecordingStart { child: Option<Child>, capture: Option<Child>, output: Option<PathBuf>, preview: Option<Preview>, portal_status: Option<Arc<PortalStatus>> }
 impl Drop for RecordingStart { fn drop(&mut self) {
     if let Some(child) = &mut self.child { terminate(child); }
@@ -117,7 +122,17 @@ impl Drop for RecordingStart { fn drop(&mut self) {
 } }
 impl RecordingRequest {
     fn launch(&self) -> Result<RecordingStart, String> {
-        if !exists("ffmpeg") { return Err("Не найден ffmpeg. Установите ffmpeg и повторите попытку.".into()); }
+        let portal = env::var_os("WAYLAND_DISPLAY").is_some() && self.mode != Mode::Audio && !self.wayland_legacy;
+        if !portal && !exists("ffmpeg") { return Err("Не найден ffmpeg. Установите ffmpeg и повторите попытку.".into()); }
+        if self.desktop_on || self.mic_on {
+            let available = available_audio_sources(&self.cancel)?;
+            for (enabled, index, label) in [(self.desktop_on, self.desktop, "системного звука"), (self.mic_on, self.mic, "микрофона")] {
+                if enabled {
+                    let selected = self.sources.get(index).ok_or_else(|| format!("Не выбран источник {label}."))?;
+                    if !available.contains(selected) { return Err(format!("Источник {label} недоступен: {selected}. Обновите устройства и выберите другой.")); }
+                }
+            }
+        }
         fs::create_dir_all(&self.directory).map_err(|e| format!("Не удалось создать папку: {e}"))?;
         let output = if self.stream { PathBuf::new() } else {
             reserve_recording_path(&self.directory, if self.mode == Mode::Audio { "mka" } else if self.mp4 { "mp4" } else { "mkv" })?
@@ -227,6 +242,15 @@ impl Default for App {
         let update_stop = Arc::new(AtomicBool::new(false));
         let update_thread = Some(start_update_check(source_dir.clone(), update_available.clone(), update_stop.clone()));
         let preview = None; let preview_error = String::new();
+        let config = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config"));
+        let scene_path = config.join("nexora-rec/scenes-v1.txt");
+        let default_scene = Scene { name: "Сцена 1".into(), mode: Mode::Screen, desktop_on: true, mic_on: false, desktop_source: None, mic_source: None, desktop_volume: 1., mic_volume: 1., denoise: false };
+        let (scenes, scene_index, scene_error, restore_scene, scene_last_saved) = match scene_store::load(&scene_path) {
+            Ok(Some((scenes, index))) => { let saved = scene_store::encode(&scenes, index); (scenes, index, None, true, saved) },
+            Ok(None) => (vec![default_scene], 0, None, false, String::new()),
+            Err(e) => (vec![default_scene], 0, Some(format!("Не удалось загрузить сцены: {e}. Файл не будет перезаписан.")), false, String::new()),
+        };
+        let initial_name = scenes[scene_index].name.clone(); let initial_mode = scenes[scene_index].mode;
         Self { start_task: None, replay_task: None, preview_task: Some(preview_rx), devices_task: Some(devices_rx), start_worker: None, replay_worker: None, preview_worker, devices_worker, shutdown, update_stop, update_cancel: Arc::new(AtomicBool::new(false)), update_thread, update_job: None, preview_enabled: true, meters_enabled: true, wayland_legacy: false, wayland_preview_running, pending_recording: false,
             gallery_before: None, gallery: Vec::new(), gallery_truncated: false, gallery_task: None, gallery_refresh: Instant::now() - Duration::from_secs(10),
             size_refresh: Instant::now() - Duration::from_secs(1), size_task: None, output_size: 0,
@@ -235,15 +259,16 @@ impl Default for App {
             preview, preview_retiring: None, replay_retiring: None, preview_texture: None, preview_error, paused: None, paused_total: Duration::ZERO,
             meters: [None, None], retired_meters: [None, None], meter_names: [String::new(), String::new()], replay: None, replay_seconds: 30,
             replay_result: Arc::new(Mutex::new(None)), update_available, update_result: Arc::new(Mutex::new(None)), updating: false, source_dir,
-            mode: Mode::Screen, scenes: vec![Scene { name: "Сцена 1".into(), mode: Mode::Screen, desktop_on: true, mic_on: false, desktop_source: None, mic_source: None, desktop_volume: 1., mic_volume: 1., denoise: false }], scene_index: 0, scene_name: "Сцена 1".into(), sources, desktop, mic, desktop_valid: false, mic_valid: false, capture_child: None, portal_status: None, preview_frames: 0, preview_fps: 0., preview_fps_at: Instant::now(), desktop_on: true, mic_on: false, denoise: false, desktop_volume: 1., mic_volume: 1., child: None, started: None, output: None, status: "Готово к работе".into(), directory: home().join("Nexora/Media/Recordings"), directory_input: home().join("Nexora/Media/Recordings").to_string_lossy().into_owned(), target_fps: 60, output_height: 0, bitrate: 8000, mp4: false, stream: false, url: String::new(), key: String::new() }
+            mode: initial_mode, scenes, scene_index, scene_name: initial_name, scene_path, scene_last_saved, scene_candidate: String::new(), scene_changed_at: Instant::now(), scene_save_worker: None, scene_error, restore_scene, confirm_delete_scene: false, sources, desktop, mic, desktop_valid: false, mic_valid: false, capture_child: None, portal_status: None, preview_frames: 0, preview_fps: 0., preview_fps_at: Instant::now(), desktop_on: true, mic_on: false, denoise: false, desktop_volume: 1., mic_volume: 1., child: None, started: None, output: None, status: "Готово к работе".into(), directory: home().join("Nexora/Media/Recordings"), directory_input: home().join("Nexora/Media/Recordings").to_string_lossy().into_owned(), target_fps: 60, output_height: 0, bitrate: 8000, mp4: false, stream: false, url: String::new(), key: String::new() }
     }
 }
 impl App {
     fn save_scene(&mut self) {
         let desktop_source = if self.desktop_valid { self.sources.get(self.desktop).cloned() } else { None }; let mic_source = if self.mic_valid { self.sources.get(self.mic).cloned() } else { None };
         if let Some(scene) = self.scenes.get_mut(self.scene_index) {
-            scene.mode = self.mode; scene.desktop_on = self.desktop_on; scene.mic_on = self.mic_on;
-            scene.desktop_source = desktop_source; scene.mic_source = mic_source; scene.desktop_volume = self.desktop_volume; scene.mic_volume = self.mic_volume; scene.denoise = self.denoise;
+            scene.mode = self.mode;
+            if self.desktop_valid { scene.desktop_on = self.desktop_on; scene.desktop_source = desktop_source; }
+            if self.mic_valid { scene.mic_on = self.mic_on; scene.mic_source = mic_source; } scene.desktop_volume = self.desktop_volume; scene.mic_volume = self.mic_volume; scene.denoise = self.denoise;
         }
     }
     fn apply_scene(&mut self, index: usize) {
@@ -355,6 +380,13 @@ impl App {
 }
 impl Drop for App { fn drop(&mut self) {
     self.shutdown.store(true, Ordering::Release);
+    if let Some(worker) = self.scene_save_worker.take() {
+        match worker.join() { Ok((snapshot, Ok(()))) => self.scene_last_saved = snapshot, _ => self.scene_error = Some("Ошибка сохранения сцен".into()) }
+    }
+    if !self.restore_scene && self.scene_error.is_none() {
+        self.save_scene(); let snapshot = scene_store::encode(&self.scenes, self.scene_index);
+        if snapshot != self.scene_last_saved { let _ = scene_store::save(&self.scene_path, &snapshot, &self.scene_last_saved); }
+    }
     for worker in [&mut self.start_worker, &mut self.replay_worker, &mut self.preview_worker, &mut self.devices_worker] {
         if let Some(worker) = worker.take() { let _ = worker.join(); }
     }
@@ -380,7 +412,10 @@ impl Drop for App { fn drop(&mut self) {
 } }
 impl eframe::App for App {
  fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-    let child_exited = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten());
+    // Drain portal diagnostics before displaying an exit; otherwise a fast preflight
+    // failure can race the stderr reader and lose the useful package/error message.
+    let child_exited = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
+        .filter(|_| self.portal_status.as_ref().map_or(true, |p| p.stderr_done.load(Ordering::Acquire)));
     if let Some(status) = child_exited {
         let error = self.portal_status.as_ref().and_then(|p| p.error.lock().ok().and_then(|mut e| e.take()));
         self.status = error.unwrap_or_else(|| format!("Процесс завершён: {status}. Подробности: nexora-rec.log в папке записей."));
@@ -413,8 +448,9 @@ impl eframe::App for App {
                 if mic_missing { self.mic_on = false; }
                 if desktop_missing || mic_missing { self.status = "Некоторые выбранные аудиоустройства исчезли и отключены. Выберите их заново.".into(); }
                 self.devices_task = None;
+                if self.restore_scene { self.restore_scene = false; self.apply_scene(self.scene_index); }
             }
-            Err(mpsc::TryRecvError::Disconnected) => self.devices_task = None,
+            Err(mpsc::TryRecvError::Disconnected) => { self.devices_task = None; if self.restore_scene { self.restore_scene = false; self.apply_scene(self.scene_index); } },
             Err(mpsc::TryRecvError::Empty) => {}
         }
     }
@@ -560,23 +596,34 @@ impl eframe::App for App {
         ui.columns(4, |columns| {
             columns[0].colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("СЦЕНЫ").strong());
             egui::ScrollArea::vertical().id_source("scene_controls").show(&mut columns[0], |ui| {
-            ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none(), |ui| {
+            ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() && !self.restore_scene, |ui| {
                 let mut selected = None;
                 for (index, scene) in self.scenes.iter().enumerate() { if ui.selectable_label(index == self.scene_index, &scene.name).clicked() { selected = Some(index); } }
-                if let Some(index) = selected { self.select_scene(index); }
+                if let Some(index) = selected { self.select_scene(index); self.confirm_delete_scene = false; }
                 if ui.add_enabled(self.scenes.len() < 64, egui::Button::new("Добавить сцену")).clicked() {
                     self.save_scene(); let mut scene = self.scenes[self.scene_index].clone(); scene.name = format!("Сцена {}", self.scenes.len() + 1);
-                    self.scenes.push(scene); self.select_scene(self.scenes.len() - 1);
+                    self.scenes.push(scene); self.select_scene(self.scenes.len() - 1); self.confirm_delete_scene = false;
                 }
-                if ui.add_enabled(self.scenes.len() > 1, egui::Button::new("Удалить сцену")).clicked() {
-                    self.scenes.remove(self.scene_index); self.scene_index = self.scene_index.min(self.scenes.len() - 1);
-                    self.apply_scene(self.scene_index);
+                if ui.add_enabled(self.scenes.len() < 64, egui::Button::new("Дублировать сцену")).clicked() {
+                    self.save_scene(); let mut scene = self.scenes[self.scene_index].clone();
+                    scene.name = format!("{} (копия)", scene.name.chars().take(119).collect::<String>());
+                    self.scenes.push(scene); self.select_scene(self.scenes.len() - 1); self.confirm_delete_scene = false;
+                }
+                if ui.add_enabled(self.scenes.len() > 1, egui::Button::new("Удалить сцену")).clicked() { self.confirm_delete_scene = true; }
+                if self.confirm_delete_scene {
+                    ui.label(format!("Удалить сцену «{}»?", self.scenes[self.scene_index].name));
+                    if ui.button("Подтвердить удаление").clicked() {
+                        self.scenes.remove(self.scene_index); self.scene_index = self.scene_index.min(self.scenes.len() - 1);
+                        self.apply_scene(self.scene_index); self.confirm_delete_scene = false;
+                    }
+                    if ui.button("Отмена").clicked() { self.confirm_delete_scene = false; }
                 }
                 ui.add(egui::TextEdit::singleline(&mut self.scene_name).char_limit(128));
                 if ui.button("Переименовать сцену").clicked() {
                     let name = self.scene_name.trim(); if !name.is_empty() { self.scenes[self.scene_index].name = name.to_owned(); } else { self.status = "Введите название сцены.".into(); }
                 }
-                ui.small("Сцены действуют до закрытия программы.");
+                if let Some(error) = &self.scene_error { ui.colored_label(egui::Color32::YELLOW, error); }
+                else { ui.small("Сцены сохраняются автоматически. Доступ к экрану портал может запрашивать снова."); }
             });
             });
             columns[1].colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("ИСТОЧНИКИ").strong());
@@ -660,10 +707,12 @@ impl eframe::App for App {
         ui.separator(); ui.heading("Мгновенный повтор");
         ui.small("Сохраняются завершённые фрагменты; при изменении фрагмента во время копирования повторите сохранение.");
         ui.horizontal(|ui| { ui.selectable_value(&mut self.replay_seconds, 30, "30 секунд"); ui.selectable_value(&mut self.replay_seconds, 60, "60 секунд"); });
-        if self.portal_status.is_some() { ui.small("Буфер повтора пока не использует поток портала; остановите запись для отдельного буфера."); }
+        let portal_replay_unavailable = env::var_os("WAYLAND_DISPLAY").is_some() && !self.wayland_legacy;
+        if portal_replay_unavailable { ui.small("Повтор через портал KDE пока недоступен: безопасный буфер видео и звука ещё не реализован."); }
+        else if self.portal_status.is_some() { ui.small("Буфер повтора не использует поток портала."); }
         if self.replay_task.is_some() || self.replay_worker.is_some() || self.replay_retiring.is_some() { ui.label("Подготовка или остановка буфера повтора…"); }
         else if self.replay.is_none() {
-            if ui.add_enabled(!self.updating && !self.pending_recording && self.devices_task.is_none() && self.portal_status.is_none() && !(env::var_os("WAYLAND_DISPLAY").is_some() && self.start_task.is_some()), egui::Button::new("Включить буфер повтора")).clicked() {
+            if ui.add_enabled(!self.updating && !self.pending_recording && !portal_replay_unavailable && self.devices_task.is_none() && self.portal_status.is_none() && !(env::var_os("WAYLAND_DISPLAY").is_some() && self.start_task.is_some()), egui::Button::new("Включить буфер повтора")).clicked() {
                 let desktop = if self.desktop_on { self.sources.get(self.desktop).map(|s| (s.clone(), self.desktop_volume, false)) } else { None };
                 let mic = if self.mic_on { self.sources.get(self.mic).map(|s| (s.clone(), self.mic_volume, self.denoise)) } else { None };
                 let (tx, rx) = mpsc::sync_channel(1); self.replay_task = Some(rx); let cancel = self.shutdown.clone();
@@ -679,6 +728,22 @@ impl eframe::App for App {
             });
         });
     });
+    if self.scene_save_worker.as_ref().map_or(false, |worker| worker.is_finished()) {
+        if let Some(worker) = self.scene_save_worker.take() {
+            match worker.join() { Ok((snapshot, Ok(()))) => self.scene_last_saved = snapshot,
+                Ok((_, Err(error))) => self.scene_error = Some(format!("Не удалось сохранить сцены: {error}")),
+                Err(_) => self.scene_error = Some("Ошибка сохранения сцен".into()) }
+        }
+    }
+    if !self.restore_scene && self.scene_error.is_none() {
+        self.save_scene();
+        let snapshot = scene_store::encode(&self.scenes, self.scene_index);
+        if snapshot != self.scene_candidate { self.scene_candidate = snapshot.clone(); self.scene_changed_at = Instant::now(); }
+        if self.scene_save_worker.is_none() && snapshot != self.scene_last_saved && self.scene_changed_at.elapsed() >= Duration::from_millis(750) {
+            let path = self.scene_path.clone(); let expected = self.scene_last_saved.clone();
+            self.scene_save_worker = Some(thread::spawn(move || { let result = scene_store::save(&path, &snapshot, &expected); (snapshot, result) }));
+        }
+    }
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.horizontal(|ui| { ui.heading("Предпросмотр"); ui.label("  Рабочее пространство"); });
         ui.add_space(6.);
@@ -1280,6 +1345,22 @@ mod tests {
         assert!(!expected_capture_exit(std::process::ExitStatus::from_raw(1 << 8)));
     }
     #[test]
+    fn scene_storage_roundtrip_and_invalid_file_preservation() {
+        let dir = TestDir::new(); let path = dir.0.join("config/scenes-v1.txt");
+        let scenes = vec![Scene { name: "Экран и микрофон".into(), mode: Mode::Screen, desktop_on: true, mic_on: true,
+            desktop_source: Some("alsa_output.monitor".into()), mic_source: Some("микрофон".into()), desktop_volume: 0.5, mic_volume: 1.25, denoise: false },
+            Scene { name: "Только звук".into(), mode: Mode::Audio, desktop_on: false, mic_on: true,
+                desktop_source: None, mic_source: Some("mic".into()), desktop_volume: 1., mic_volume: 2., denoise: true }];
+        let text = scene_store::encode(&scenes, 1); scene_store::save(&path, &text, "").unwrap();
+        let (loaded, index) = scene_store::load(&path).unwrap().unwrap();
+        assert_eq!(scene_store::encode(&loaded, index), text); assert_eq!(index, 1);
+        fs::write(&path, "НЕИЗВЕСТНАЯ ВЕРСИЯ").unwrap();
+        assert!(scene_store::load(&path).is_err());
+        assert!(scene_store::save(&path, &text, &text).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "НЕИЗВЕСТНАЯ ВЕРСИЯ");
+        assert!(scene_store::decode("NEXORAREC_SCENES_V1\t0\nff\tscreen\t1\t0\t-\t-\t1\t1\t0\n").is_err());
+    }
+    #[test]
     fn refreshed_devices_preserve_selection_or_report_missing() {
         let sources = vec!["new.monitor".to_owned(), "microphone".to_owned(), "old.monitor".to_owned()];
         assert_eq!(select_audio_device(&sources, Some("old.monitor"), true), (2, false));
@@ -1350,7 +1431,7 @@ fn start_portal_recording(output: &Path, desktop: Option<(&str, f32)>, mic: Opti
     let stdout = match child.stdout.take() { Some(v) => v, None => { terminate(&mut child); return Err("Нет потока предпросмотра".into()); } };
     let stderr = match child.stderr.take() { Some(v) => v, None => { terminate(&mut child); return Err("Нет журнала захвата".into()); } };
     let log = match fs::File::create(logdir.join("nexora-rec.log")) { Ok(f) => f, Err(e) => { terminate(&mut child); return Err(e.to_string()); } };
-    let status = Arc::new(PortalStatus { ready: AtomicBool::new(false), fps_ready: AtomicBool::new(false), fps: AtomicU32::new(0f32.to_bits()), desktop_ready: AtomicBool::new(false), mic_ready: AtomicBool::new(false), desktop_peak: AtomicU32::new(0f32.to_bits()), mic_peak: AtomicU32::new(0f32.to_bits()), error: Mutex::new(None) });
+    let status = Arc::new(PortalStatus { ready: AtomicBool::new(false), stderr_done: AtomicBool::new(false), fps_ready: AtomicBool::new(false), fps: AtomicU32::new(0f32.to_bits()), desktop_ready: AtomicBool::new(false), mic_ready: AtomicBool::new(false), desktop_peak: AtomicU32::new(0f32.to_bits()), mic_peak: AtomicU32::new(0f32.to_bits()), error: Mutex::new(None) });
     let status_copy = status.clone();
     thread::spawn(move || {
         let mut log = log;
@@ -1367,6 +1448,7 @@ fn start_portal_recording(output: &Path, desktop: Option<(&str, f32)>, mic: Opti
             else if let Some(error) = line.strip_prefix("NEXORA_ERROR:") { if let Ok(mut slot) = status_copy.error.lock() { *slot = Some(error.to_owned()); } }
             if !line.starts_with("NEXORA_") || line.starts_with("NEXORA_ERROR:") { let _ = writeln!(log, "{line}"); }
         }
+        status_copy.stderr_done.store(true, Ordering::Release);
     });
     let frame = Arc::new(Mutex::new(None)); let recycle = Arc::new(Mutex::new(None));
     let dest = frame.clone(); let recycled = recycle.clone();

@@ -54,7 +54,7 @@ class PortalPipelineTests(unittest.TestCase):
         gst = types.SimpleNamespace(
             init=lambda _x: None,
             Pipeline=types.SimpleNamespace(new=lambda _name: FakePipeline()),
-            ElementFactory=types.SimpleNamespace(make=self.make),
+            ElementFactory=types.SimpleNamespace(make=self.make, find=lambda name: None if name in self.missing else object()),
             Caps=types.SimpleNamespace(from_string=lambda value: value),
             PadProbeType=types.SimpleNamespace(BUFFER=1),
             State=types.SimpleNamespace(PLAYING=1),
@@ -92,6 +92,27 @@ class PortalPipelineTests(unittest.TestCase):
         self.assertIn("appsink", self.created)
         self.assertNotIn("matroskamux", self.created)
         self.assertNotIn("x264enc", self.created)
+
+    def test_preflight_checks_only_plugins_needed_for_mode(self):
+        self.missing = {"matroskamux", "avenc_aac"}
+        self.module.check_plugins(self.capture(True).args)
+        with self.assertRaisesRegex(RuntimeError, "matroskamux.*gst-plugins-good"):
+            self.module.check_plugins(self.capture(False).args)
+        self.missing = {"avenc_aac"}
+        capture = self.capture(False)
+        capture.args.mic = "test-mic"
+        with self.assertRaisesRegex(RuntimeError, "avenc_aac.*gst-libav"):
+            self.module.check_plugins(capture.args)
+
+    def test_preflight_checks_audio_plugins_for_each_input(self):
+        self.missing = {"pulsesrc"}
+        for desktop, mic in (("monitor", ""), ("", "mic"), ("monitor", "mic")):
+            capture = self.capture(False)
+            capture.args.desktop, capture.args.mic = desktop, mic
+            with self.subTest(desktop=desktop, mic=mic):
+                with self.assertRaisesRegex(RuntimeError, "pulsesrc.*gst-plugins-good"):
+                    self.module.check_plugins(capture.args)
+        self.module.check_plugins(self.capture(False).args)
 
     def test_missing_matroska_explains_arch_package(self):
         self.missing = {"matroskamux"}

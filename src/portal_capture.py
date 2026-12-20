@@ -25,6 +25,32 @@ except (ImportError, ValueError) as exc:
     sys.exit(1)
 
 
+PLUGIN_PACKAGES = {
+    "pipewiresrc": "gst-plugin-pipewire", "matroskamux": "gst-plugins-good",
+    "mp4mux": "gst-plugins-good", "pulsesrc": "gst-plugins-good", "level": "gst-plugins-good",
+    "x264enc": "gst-plugins-ugly", "h264parse": "gst-plugins-bad", "aacparse": "gst-plugins-bad",
+    "avenc_aac": "gst-libav", "videorate": "gst-plugins-base", "videoscale": "gst-plugins-base",
+    "videoconvert": "gst-plugins-base", "audioconvert": "gst-plugins-base",
+    "audioresample": "gst-plugins-base", "volume": "gst-plugins-base",
+    "audiomixer": "gst-plugins-base", "appsink": "gst-plugins-base",
+}
+
+
+def check_plugins(args):
+    required = {"pipewiresrc", "tee", "queue", "capsfilter"}
+    if not args.no_preview:
+        required.update(("videorate", "videoscale", "videoconvert", "appsink"))
+    if not args.preview_only:
+        required.update(("filesink", "videorate", "videoscale", "videoconvert", "x264enc", "h264parse"))
+        required.add("mp4mux" if args.mp4 else "matroskamux")
+        if args.desktop or args.mic:
+            required.update(("pulsesrc", "level", "audioconvert", "audioresample", "audiomixer", "volume", "avenc_aac", "aacparse"))
+    missing = sorted(name for name in required if Gst.ElementFactory.find(name) is None)
+    if missing:
+        packages = sorted({PLUGIN_PACKAGES.get(name, "gstreamer") for name in missing})
+        raise RuntimeError("Не найдены компоненты GStreamer: {}. Установите пакеты: {}.".format(", ".join(missing), ", ".join(packages)))
+
+
 class Capture:
     def __init__(self, args):
         self.args = args
@@ -132,15 +158,7 @@ class Capture:
         def element(factory, name=None, **properties):
             item = Gst.ElementFactory.make(factory, name)
             if item is None:
-                packages = {
-                    "matroskamux": "gst-plugins-good", "mp4mux": "gst-plugins-good",
-                    "pipewiresrc": "gst-plugin-pipewire", "x264enc": "gst-plugins-ugly",
-                    "h264parse": "gst-plugins-bad", "aacparse": "gst-plugins-bad",
-                    "avenc_aac": "gst-libav", "pulsesrc": "gst-plugins-good",
-                    "videorate": "gst-plugins-base", "videoscale": "gst-plugins-base",
-                    "videoconvert": "gst-plugins-base", "appsink": "gst-plugins-base",
-                }
-                package = packages.get(factory)
+                package = PLUGIN_PACKAGES.get(factory)
                 hint = ". Установите пакет {} и перезапустите программу.".format(package) if package else ". Проверьте установку GStreamer."
                 raise RuntimeError("Не найден компонент GStreamer: " + factory + hint)
             for name, value in properties.items():
@@ -334,6 +352,8 @@ def main():
     if args.preview_only and args.no_preview:
         parser.error("режим предпросмотра нельзя использовать с --no-preview")
     try:
+        Gst.init(None)
+        check_plugins(args)
         return Capture(args).start()
     except Exception as exc:
         message("NEXORA_ERROR:" + str(exc))
