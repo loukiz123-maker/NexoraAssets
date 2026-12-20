@@ -320,7 +320,7 @@ impl App {
         if self.start_task.is_some() || self.start_worker.is_some() { return; }
         if self.updating || self.child.is_some() || self.finalizer.is_some() { self.status = "Дождитесь завершения текущей операции.".into(); return; }
         if (self.desktop_on && !self.desktop_valid) || (self.mic_on && !self.mic_valid) {
-            self.status = "Выберите доступные аудиоустройства или отключите соответствующие источники.".into(); return;
+            self.status = "Выберите доступные аудиоустройства или отключите соответствующие источники.".into(); self.last_error = self.status.clone(); return;
         }
         if env::var_os("WAYLAND_DISPLAY").is_some() && !self.wayland_legacy && self.mode != Mode::Audio && (self.replay.is_some() || self.replay_task.is_some() || self.replay_retiring.is_some()) {
             self.status = "Перед записью через портал остановите отдельный буфер повтора.".into(); return;
@@ -492,7 +492,7 @@ impl eframe::App for App {
         match task.try_recv() {
             Ok(Ok(mut started)) => { self.child = started.child.take(); self.capture_child = started.capture.take(); self.output = started.output.take(); self.portal_status = started.portal_status.take(); if let Some(preview) = started.preview.take() { self.preview = Some(preview); self.preview_error.clear(); } self.started = if self.portal_status.is_some() { None } else { Some(Instant::now()) }; self.paused = None; self.paused_total = Duration::ZERO; self.output_size = 0; self.status = if self.portal_status.is_some() { "Ожидание разрешения на захват экрана…".into() } else { "Запись запущена".into() }; self.start_task = None; }
             Ok(Err(error)) => { self.last_error = error.clone(); self.status = error; self.start_task = None; }
-            Err(mpsc::TryRecvError::Disconnected) => { self.status = "Не удалось подготовить запись".into(); self.start_task = None; }
+            Err(mpsc::TryRecvError::Disconnected) => { self.status = "Не удалось подготовить запись: процесс подготовки завершился неожиданно.".into(); self.last_error = self.status.clone(); self.start_task = None; }
             Err(mpsc::TryRecvError::Empty) => {}
         }
     }

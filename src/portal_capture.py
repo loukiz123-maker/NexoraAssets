@@ -98,14 +98,14 @@ class Capture:
                 self.bus.signal_unsubscribe(self.request_subscription)
                 self.request_subscription = None
             self.request = None
-            code, result = value.unpack()
-            if code:
-                self.fail("Доступ к экрану отклонён или отменён (код {}).".format(code))
-                return
             try:
+                code, result = value.unpack()
+                if code:
+                    self.fail("Портал: запрос {} отклонён или отменён (код {}).".format(method, code))
+                    return
                 on_response(result)
             except Exception as exc:
-                self.fail("Ошибка портала: " + str(exc))
+                self.fail("Ошибка при обработке ответа портала {}: {}".format(method, exc))
 
         self.request_subscription = self.bus.signal_subscribe(
             "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request",
@@ -326,7 +326,8 @@ class Capture:
     def bus_message(self, _bus, event):
         if event.type == Gst.MessageType.ERROR:
             error, details = event.parse_error()
-            self.fail("Ошибка GStreamer: {} {}".format(error, details or ""))
+            source = event.src.get_name() if event.src is not None else "неизвестный компонент"
+            self.fail("Ошибка GStreamer ({}): {} {}".format(source, error, details or ""))
         elif event.type == Gst.MessageType.ELEMENT:
             structure = event.get_structure()
             if structure is not None and structure.get_name() == "level":

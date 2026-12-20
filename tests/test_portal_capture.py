@@ -1,6 +1,7 @@
 """Structural tests with fake GI; they do not exercise a real GStreamer session."""
 import importlib.util
 import pathlib
+import subprocess
 import sys
 import types
 import unittest
@@ -170,6 +171,48 @@ class PortalPipelineTests(unittest.TestCase):
         on_response.assert_called_once_with({"session_handle": "session"})
         self.assertEqual(capture.bus.unsubscribed, 42)
         self.assertIsNone(capture.request_subscription)
+        capture.fail = mock.Mock()
+        malformed = types.SimpleNamespace(unpack=mock.Mock(side_effect=ValueError("неверный ответ")))
+        callbacks[0](None, None, None, None, None, malformed)
+        self.assertIn("CreateSession", capture.fail.call_args.args[0])
+        self.assertIn("неверный ответ", capture.fail.call_args.args[0])
+
+    def test_gstreamer_error_includes_failing_element(self):
+        capture = self.capture(False)
+        capture.stopping = False
+        capture.result = 0
+        capture.loop = types.SimpleNamespace(quit=mock.Mock())
+        event = types.SimpleNamespace(type=1, src=types.SimpleNamespace(get_name=lambda: "pipewiresrc0"),
+                                      parse_error=lambda: ("ошибка потока", "debug"))
+        with mock.patch.object(self.module, "message") as report:
+            capture.bus_message(None, event)
+        self.assertIn("pipewiresrc0", report.call_args.args[0])
+        self.assertEqual(capture.result, 1)
+        capture.loop.quit.assert_called_once()
+
+    def test_real_helper_process_reports_missing_plugin(self):
+        # Run the real helper entry point in a child; only GI is replaced.
+        helper = str(pathlib.Path(__file__).parents[1] / "src/portal_capture.py")
+        bootstrap = """
+import runpy, sys, types
+gi = types.ModuleType('gi')
+gi.require_version = lambda *args: None
+repo = types.ModuleType('gi.repository')
+repo.Gio = repo.GLib = repo.GstApp = types.SimpleNamespace()
+repo.Gst = types.SimpleNamespace(init=lambda *_: None,
+    ElementFactory=types.SimpleNamespace(find=lambda name: None if name == 'matroskamux' else object()))
+gi.repository = repo
+sys.modules['gi'] = gi
+sys.modules['gi.repository'] = repo
+sys.argv = [sys.argv[1], '--output', '/unused/recording.mkv', '--no-preview']
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        result = subprocess.run([sys.executable, "-c", bootstrap, helper], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("NEXORA_ERROR:", result.stderr)
+        self.assertIn("matroskamux", result.stderr)
+        self.assertIn("gst-plugins-good", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_revoked_session_reports_failure(self):
         capture = self.capture(False)
