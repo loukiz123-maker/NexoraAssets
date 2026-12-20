@@ -6,6 +6,7 @@ stdin for EOS, and reads status lines from stderr. No shell is involved.
 import argparse
 import os
 import queue
+import shutil
 import sys
 import threading
 import time
@@ -39,7 +40,7 @@ PLUGIN_PACKAGES = {
 def check_plugins(args):
     required = {"pipewiresrc", "tee", "queue", "capsfilter"}
     if not args.no_preview:
-        required.update(("videorate", "videoscale", "videoconvert", "appsink"))
+        required.update(("videoscale", "videoconvert", "appsink"))
     if not args.preview_only:
         required.update(("filesink", "videorate", "videoscale", "videoconvert", "x264enc", "h264parse"))
         required.add("mp4mux" if args.mp4 else "matroskamux")
@@ -51,6 +52,16 @@ def check_plugins(args):
         raise RuntimeError("Не найдены компоненты GStreamer: {}. Установите пакеты: {}.".format(", ".join(missing), ", ".join(packages)))
 
 
+def check_storage(output):
+    try:
+        free = shutil.disk_usage(os.path.dirname(os.path.abspath(output))).free
+    except OSError as exc:
+        raise RuntimeError("Не удалось проверить свободное место в папке записи: " + str(exc)) from exc
+    if free < 128 * 1024 * 1024:
+        raise RuntimeError("В папке записи осталось менее 128 МиБ. Освободите место или выберите другую папку.")
+    return free
+
+
 class Capture:
     def __init__(self, args):
         self.args = args
@@ -59,10 +70,15 @@ class Capture:
         self.session = None
         self.request = None
         self.request_subscription = None
+        self.session_subscription = None
         self.fd = None
         self.pipeline = None
         self.count = 0
+        self.input_count = 0
+        self.last_input_count = 0
         self.last_count = 0
+        self.next_preview_time = 0.0
+        self.record_rate = None
         self.last_time = time.monotonic()
         self.ready = False
         self.stopping = False
@@ -130,9 +146,17 @@ class Capture:
 
     def created(self, result):
         self.session = result["session_handle"]
+        self.session_subscription = self.bus.signal_subscribe(
+            "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Session", "Closed",
+            self.session, None, Gio.DBusSignalFlags.NONE, self.session_closed)
+        message("NEXORA_STAGE:Сессия портала создана; выберите экран или окно.")
         options = {"types": GLib.Variant("u", 3), "multiple": GLib.Variant("b", False),
                    "cursor_mode": GLib.Variant("u", 2)}
         self.request_portal("SelectSources", options, self.selected)
+
+    def session_closed(self, *_args):
+        if not self.stopping:
+            self.fail("Системный портал закрыл сеанс захвата. Экран отключён или доступ отозван; проверьте файл записи.")
 
     def selected(self, _result):
         self.request_portal("Start", {}, self.granted)
@@ -149,6 +173,7 @@ class Capture:
             Gio.DBusCallFlags.NONE, 10000, None, None,
         )
         self.fd = descriptors.get(reply.unpack()[0])
+        message("NEXORA_STAGE:Доступ разрешён; подключается поток PipeWire.")
         self.create_pipeline(node_id)
 
     def create_pipeline(self, node_id):
@@ -172,10 +197,11 @@ class Capture:
                     raise RuntimeError("Не удалось соединить компоненты {} и {}".format(left.get_name(), right.get_name()))
 
         def capped_queue(buffers):
-            return element("queue", max_size_buffers=buffers, max_size_bytes=0,
+            return element("queue", max_size_buffers=buffers, max_size_bytes=64 * 1024 * 1024,
                            max_size_time=0, leaky=2)
 
         src = element("pipewiresrc", path=str(node_id), fd=self.fd, do_timestamp=True)
+        src.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.input_buffer)
         tee = element("tee")
         link(src, tee)
         if not self.args.preview_only:
@@ -184,6 +210,7 @@ class Capture:
             link(mux, sink)
 
             rate = element("videorate", drop_only=True)
+            self.record_rate = rate
             caps = "video/x-raw,framerate={}/1".format(self.args.fps)
             if self.args.height:
                 caps += ",width={},height={}".format(self.args.height * 16 // 9, self.args.height)
@@ -196,14 +223,15 @@ class Capture:
             parser.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.video_buffer)
 
         if not self.args.no_preview:
-            preview_rate = element("videorate", drop_only=True)
             preview_caps = element("capsfilter", caps=Gst.Caps.from_string(
-                "video/x-raw,format=RGBA,width=640,height=360,framerate=10/1"))
+                "video/x-raw,format=RGBA,width=640,height=360"))
             appsink = element("appsink", emit_signals=True, max_buffers=1, drop=True, sync=False)
             appsink.connect("new-sample", self.preview_sample)
-            # Drop excess frames before scaling/conversion so preview work stays bounded.
-            link(tee, capped_queue(1), preview_rate, element("videoscale"),
-                 element("videoconvert"), preview_caps, appsink)
+            preview_queue = capped_queue(1)
+            # Throttle only this branch before scaling. A 10 FPS capsfilter on the
+            # tee can influence upstream negotiation and reduce recording FPS.
+            preview_queue.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.preview_throttle)
+            link(tee, preview_queue, element("videoscale"), element("videoconvert"), preview_caps, appsink)
 
         inputs = [("desktop", self.args.desktop, self.args.desktop_volume), ("mic", self.args.mic, self.args.mic_volume)]
         inputs = [(kind, name, volume) for kind, name, volume in inputs if name]
@@ -223,8 +251,20 @@ class Capture:
         bus = self.pipeline.get_bus()
         bus.add_signal_watch()
         bus.connect("message", self.bus_message)
+        message("NEXORA_STAGE:" + ("Запускается предпросмотр." if self.args.preview_only else "Запускается программный кодировщик H.264 и запись в файл."))
         if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             raise RuntimeError("Не удалось запустить поток захвата")
+
+    def input_buffer(self, _pad, _info):
+        self.input_count += 1
+        return Gst.PadProbeReturn.OK
+
+    def preview_throttle(self, _pad, _info):
+        now = time.monotonic()
+        if now < self.next_preview_time:
+            return Gst.PadProbeReturn.DROP
+        self.next_preview_time = now + 0.1
+        return Gst.PadProbeReturn.OK
 
     def video_buffer(self, _pad, _info):
         self.count += 1
@@ -268,8 +308,10 @@ class Capture:
         now = time.monotonic()
         elapsed = now - self.last_time
         if elapsed > 0 and self.ready and not self.stopping:
-            message("NEXORA_FPS:{:.2f}".format((self.count - self.last_count) / elapsed))
-        self.last_time, self.last_count = now, self.count
+            dropped = self.record_rate.get_property("drop") if self.record_rate is not None else 0
+            message("NEXORA_FPS:{:.2f}:{:.2f}:{}".format((self.count - self.last_count) / elapsed,
+                (self.input_count - self.last_input_count) / elapsed, dropped))
+        self.last_time, self.last_count, self.last_input_count = now, self.count, self.input_count
         return not self.stopping
 
     def read_commands(self):
@@ -295,8 +337,12 @@ class Capture:
                     except (TypeError, ValueError):
                         pass
         elif event.type == Gst.MessageType.EOS:
-            self.result = 0
-            self.loop.quit()
+            if not self.stopping:
+                self.fail("Поток записи неожиданно завершился. Проверьте доступ к экрану и воспроизводимость файла.")
+            else:
+                self.result = 0
+                message("NEXORA_STAGE:Поток завершён; контейнер закрывается.")
+                self.loop.quit()
 
     def stop(self):
         if self.stopping:
@@ -321,6 +367,8 @@ class Capture:
             self.pipeline.set_state(Gst.State.NULL)
         if self.request_subscription is not None:
             self.bus.signal_unsubscribe(self.request_subscription)
+        if self.session_subscription is not None:
+            self.bus.signal_unsubscribe(self.session_subscription)
         for path, interface in [(self.request, "org.freedesktop.portal.Request"),
                                 (self.session, "org.freedesktop.portal.Session")]:
             if path:
@@ -354,6 +402,10 @@ def main():
     try:
         Gst.init(None)
         check_plugins(args)
+        message("NEXORA_STAGE:Необходимые плагины GStreamer найдены.")
+        if not args.preview_only:
+            free = check_storage(args.output)
+            message("NEXORA_STAGE:Папка записи доступна; свободно {:.0f} МиБ.".format(free / 1048576))
         return Capture(args).start()
     except Exception as exc:
         message("NEXORA_ERROR:" + str(exc))

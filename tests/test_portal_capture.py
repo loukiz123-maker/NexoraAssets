@@ -10,9 +10,10 @@ from unittest import mock
 class FakeElement:
     def __init__(self, kind):
         self.kind = kind
+        self.properties = {}
 
-    def set_property(self, *_args):
-        pass
+    def set_property(self, name, value):
+        self.properties[name] = value
 
     def link(self, _other):
         return True
@@ -50,6 +51,7 @@ class FakePipeline:
 class PortalPipelineTests(unittest.TestCase):
     def setUp(self):
         self.created = []
+        self.elements = []
         self.missing = set()
         gst = types.SimpleNamespace(
             init=lambda _x: None,
@@ -57,6 +59,8 @@ class PortalPipelineTests(unittest.TestCase):
             ElementFactory=types.SimpleNamespace(make=self.make, find=lambda name: None if name in self.missing else object()),
             Caps=types.SimpleNamespace(from_string=lambda value: value),
             PadProbeType=types.SimpleNamespace(BUFFER=1),
+            PadProbeReturn=types.SimpleNamespace(OK="ok", DROP="drop"),
+            MessageType=types.SimpleNamespace(ERROR=1, ELEMENT=2, EOS=3),
             State=types.SimpleNamespace(PLAYING=1),
             StateChangeReturn=types.SimpleNamespace(FAILURE="failed"),
             util_set_object_arg=lambda *_args: None,
@@ -76,7 +80,9 @@ class PortalPipelineTests(unittest.TestCase):
 
     def make(self, kind, _name):
         self.created.append(kind)
-        return None if kind in self.missing else FakeElement(kind)
+        element = FakeElement(kind)
+        self.elements.append(element)
+        return None if kind in self.missing else element
 
     def capture(self, preview_only):
         capture = self.module.Capture.__new__(self.module.Capture)
@@ -92,6 +98,54 @@ class PortalPipelineTests(unittest.TestCase):
         self.assertIn("appsink", self.created)
         self.assertNotIn("matroskamux", self.created)
         self.assertNotIn("x264enc", self.created)
+
+    def test_preview_does_not_force_a_ten_fps_caps(self):
+        self.capture(False).create_pipeline(5)
+        caps = [item.properties.get("caps", "") for item in self.elements if item.kind == "capsfilter"]
+        self.assertTrue(any("framerate=30/1" in cap for cap in caps))
+        self.assertTrue(any("format=RGBA" in cap and "framerate" not in cap for cap in caps))
+
+    def test_preview_throttle_drops_only_preview_buffers(self):
+        capture = self.capture(True)
+        capture.next_preview_time = 0.0
+        with mock.patch.object(self.module.time, "monotonic", side_effect=[1.0, 1.05, 1.11]):
+            self.assertEqual(capture.preview_throttle(None, None), "ok")
+            self.assertEqual(capture.preview_throttle(None, None), "drop")
+            self.assertEqual(capture.preview_throttle(None, None), "ok")
+
+    def test_unexpected_eos_is_an_error_not_success(self):
+        capture = self.capture(False)
+        capture.stopping = False
+        capture.result = 0
+        capture.loop = types.SimpleNamespace(quit=mock.Mock())
+        capture.bus_message(None, types.SimpleNamespace(type=3))
+        self.assertEqual(capture.result, 1)
+        capture.loop.quit.assert_called_once()
+
+    def test_stop_before_pipeline_is_idempotent(self):
+        capture = self.capture(False)
+        capture.stopping = False
+        capture.pipeline = None
+        capture.result = 1
+        capture.loop = types.SimpleNamespace(quit=mock.Mock())
+        self.assertFalse(capture.stop())
+        self.assertFalse(capture.stop())
+        self.assertEqual(capture.result, 0)
+        capture.loop.quit.assert_called_once()
+
+    def test_revoked_session_reports_failure(self):
+        capture = self.capture(False)
+        capture.stopping = False
+        capture.result = 0
+        capture.loop = types.SimpleNamespace(quit=mock.Mock())
+        capture.session_closed()
+        self.assertEqual(capture.result, 1)
+        capture.loop.quit.assert_called_once()
+
+    def test_storage_warning_does_not_change_files(self):
+        with mock.patch.object(self.module.shutil, "disk_usage", return_value=types.SimpleNamespace(free=1024)):
+            with self.assertRaisesRegex(RuntimeError, "менее 128 МиБ"):
+                self.module.check_storage("/tmp/output.mkv")
 
     def test_preflight_checks_only_plugins_needed_for_mode(self):
         self.missing = {"matroskamux", "avenc_aac"}

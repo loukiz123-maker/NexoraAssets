@@ -1,6 +1,6 @@
 use eframe::egui;
 mod scene_store;
-use std::{env, fs, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}, io::{BufRead, BufReader, Read, Write}, sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering}}, thread};
+use std::{env, fs, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}, io::{BufRead, BufReader, Read, Write}, sync::{mpsc, Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering}}, thread};
 
 #[derive(PartialEq, Clone, Copy)]
 enum Mode { Screen, Region, Camera, Audio }
@@ -16,7 +16,7 @@ struct App {
     desktop_on: bool, mic_on: bool, denoise: bool, desktop_volume: f32, mic_volume: f32,
     child: Option<Child>, capture_child: Option<Child>, started: Option<Instant>, output: Option<PathBuf>,
     portal_status: Option<Arc<PortalStatus>>, preview_frames: u64, preview_fps: f32, preview_fps_at: Instant,
-    status: String, directory: PathBuf, directory_input: String, stream: bool, url: String, key: String,
+    status: String, last_error: String, directory: PathBuf, directory_input: String, stream: bool, url: String, key: String,
     target_fps: u32, output_height: u32, bitrate: u32, mp4: bool,
     paused: Option<Instant>, paused_total: Duration,
     preview: Option<Preview>, preview_retiring: Option<thread::JoinHandle<()>>, replay_retiring: Option<thread::JoinHandle<()>>, preview_texture: Option<egui::TextureHandle>, preview_error: String,
@@ -114,7 +114,7 @@ impl GalleryResult {
         self.directory == directory && self.before.as_deref() == before
     }
 }
-struct PortalStatus { ready: AtomicBool, stderr_done: AtomicBool, fps_ready: AtomicBool, fps: AtomicU32, desktop_ready: AtomicBool, mic_ready: AtomicBool, desktop_peak: AtomicU32, mic_peak: AtomicU32, error: Mutex<Option<String>> }
+struct PortalStatus { ready: AtomicBool, stderr_done: AtomicBool, fps_ready: AtomicBool, fps: AtomicU32, input_fps: AtomicU32, rate_dropped: AtomicU64, stage: Mutex<String>, desktop_ready: AtomicBool, mic_ready: AtomicBool, desktop_peak: AtomicU32, mic_peak: AtomicU32, error: Mutex<Option<String>> }
 struct RecordingStart { child: Option<Child>, capture: Option<Child>, output: Option<PathBuf>, preview: Option<Preview>, portal_status: Option<Arc<PortalStatus>> }
 impl Drop for RecordingStart { fn drop(&mut self) {
     if let Some(child) = &mut self.child { terminate(child); }
@@ -219,8 +219,9 @@ impl RecordingRequest {
                 if !(self.url.starts_with("rtmp://") || self.url.starts_with("rtmps://")) || self.key.is_empty() { return Err("Укажите RTMP-адрес и ключ трансляции".into()); }
                 cmd.args(["-f", "flv", &format!("{}/{}", self.url.trim_end_matches('/'), self.key)]);
             } else { cmd.arg(&output); }
-            let log = fs::File::create(self.directory.join("nexora-rec.log")).map_err(|e| e.to_string())?;
-            child = Some(cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::from(log)).spawn().map_err(|e| format!("Не удалось запустить ffmpeg: {e}"))?);
+            // FFmpeg can echo RTMP URLs including stream keys on errors. Never log them.
+            let stderr = if self.stream { Stdio::null() } else { Stdio::from(fs::File::create(self.directory.join("nexora-rec.log")).map_err(|e| e.to_string())?) };
+            child = Some(cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(stderr).spawn().map_err(|e| format!("Не удалось запустить ffmpeg: {e}"))?);
         }
         let result = RecordingStart { child, capture: capture_child, output: if self.stream { None } else { Some(output) }, preview: portal_preview, portal_status };
         if self.cancel.load(Ordering::Acquire) { return Err("Запуск отменён".into()); }
@@ -259,7 +260,7 @@ impl Default for App {
             preview, preview_retiring: None, replay_retiring: None, preview_texture: None, preview_error, paused: None, paused_total: Duration::ZERO,
             meters: [None, None], retired_meters: [None, None], meter_names: [String::new(), String::new()], replay: None, replay_seconds: 30,
             replay_result: Arc::new(Mutex::new(None)), update_available, update_result: Arc::new(Mutex::new(None)), updating: false, source_dir,
-            mode: initial_mode, scenes, scene_index, scene_name: initial_name, scene_path, scene_last_saved, scene_candidate: String::new(), scene_changed_at: Instant::now(), scene_save_worker: None, scene_error, restore_scene, confirm_delete_scene: false, sources, desktop, mic, desktop_valid: false, mic_valid: false, capture_child: None, portal_status: None, preview_frames: 0, preview_fps: 0., preview_fps_at: Instant::now(), desktop_on: true, mic_on: false, denoise: false, desktop_volume: 1., mic_volume: 1., child: None, started: None, output: None, status: "Готово к работе".into(), directory: home().join("Nexora/Media/Recordings"), directory_input: home().join("Nexora/Media/Recordings").to_string_lossy().into_owned(), target_fps: 60, output_height: 0, bitrate: 8000, mp4: false, stream: false, url: String::new(), key: String::new() }
+            mode: initial_mode, scenes, scene_index, scene_name: initial_name, scene_path, scene_last_saved, scene_candidate: String::new(), scene_changed_at: Instant::now(), scene_save_worker: None, scene_error, restore_scene, confirm_delete_scene: false, sources, desktop, mic, desktop_valid: false, mic_valid: false, capture_child: None, portal_status: None, preview_frames: 0, preview_fps: 0., preview_fps_at: Instant::now(), desktop_on: true, mic_on: false, denoise: false, desktop_volume: 1., mic_volume: 1., child: None, started: None, output: None, status: "Готово к работе".into(), last_error: String::new(), directory: home().join("Nexora/Media/Recordings"), directory_input: home().join("Nexora/Media/Recordings").to_string_lossy().into_owned(), target_fps: 60, output_height: 0, bitrate: 8000, mp4: false, stream: false, url: String::new(), key: String::new() }
     }
 }
 impl App {
@@ -326,6 +327,7 @@ impl App {
                 self.status = "Подготовка записи: закрывается предпросмотр. Портал может снова запросить разрешение.".into(); return;
             }
         }
+        self.last_error.clear();
         let request = RecordingRequest { mode: self.mode, sources: self.sources.clone(), desktop: self.desktop, mic: self.mic,
             desktop_on: self.desktop_on, mic_on: self.mic_on, denoise: self.denoise, desktop_volume: self.desktop_volume, mic_volume: self.mic_volume,
             directory: self.directory.clone(), stream: self.stream, url: self.url.clone(), key: self.key.clone(), target_fps: self.target_fps, output_height: self.output_height, bitrate: self.bitrate, mp4: self.mp4, preview_enabled: self.preview_enabled, wayland_legacy: self.wayland_legacy, cancel: self.shutdown.clone() };
@@ -358,6 +360,7 @@ impl App {
         self.forced_finalization.store(false, Ordering::Release);
         if let Ok(mut error) = self.finalization_error.lock() { *error = None; }
         let force = self.force_finalize.clone(); let forced = self.forced_finalization.clone(); let finalization_error = self.finalization_error.clone();
+        let portal_status = self.portal_status.take(); let final_portal = portal_status.clone();
         self.finalizer = Some(thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
             while child.is_some() || capture.is_some() {
@@ -373,8 +376,15 @@ impl App {
                 }
                 if child.is_some() || capture.is_some() { thread::sleep(Duration::from_millis(50)); }
             }
+            if let Some(portal) = final_portal {
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while !portal.stderr_done.load(Ordering::Acquire) && Instant::now() < deadline { thread::sleep(Duration::from_millis(10)); }
+                if let Some(message) = portal.error.lock().ok().and_then(|mut error| error.take()) {
+                    if let Ok(mut error) = finalization_error.lock() { *error = Some(format!("{message} Проверьте файл записи.")); }
+                }
+            }
         }));
-        if self.portal_status.take().is_some() { self.stop_preview(); }
+        if portal_status.is_some() { self.stop_preview(); }
         self.started = None; self.status = "Запись останавливается; файл завершается.".into();
     }
 }
@@ -414,16 +424,17 @@ impl eframe::App for App {
  fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
     // Drain portal diagnostics before displaying an exit; otherwise a fast preflight
     // failure can race the stderr reader and lose the useful package/error message.
-    let child_exited = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten())
-        .filter(|_| self.portal_status.as_ref().map_or(true, |p| p.stderr_done.load(Ordering::Acquire)));
+    let raw_child_exited = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten());
+    let child_exited = raw_child_exited.filter(|_| self.portal_status.as_ref().map_or(true, |p| p.stderr_done.load(Ordering::Acquire)));
     if let Some(status) = child_exited {
         let error = self.portal_status.as_ref().and_then(|p| p.error.lock().ok().and_then(|mut e| e.take()));
-        self.status = error.unwrap_or_else(|| format!("Процесс завершён: {status}. Подробности: nexora-rec.log в папке записей."));
+        self.status = error.unwrap_or_else(|| format!("Запись неожиданно завершилась: {status}. Проверьте файл и журнал."));
+        self.last_error = self.status.clone();
         self.child = None; self.started = None;
         if self.portal_status.take().is_some() { self.stop_preview(); }
         if let Some(mut capture) = self.capture_child.take() { terminate(&mut capture); }
     }
-    if self.started.is_none() && self.child.is_some() && self.portal_status.as_ref().map_or(false, |p| p.ready.load(Ordering::Acquire)) {
+    if raw_child_exited.is_none() && self.started.is_none() && self.child.is_some() && self.portal_status.as_ref().map_or(false, |p| p.ready.load(Ordering::Acquire)) {
         self.started = Some(Instant::now()); self.status = "Запись запущена".into();
     }
     ctx.request_repaint_after(if self.portal_status.is_some() || self.preview.as_ref().map_or(false, |p| p.child.is_some()) || (self.meters_enabled && self.meters.iter().any(Option::is_some)) { Duration::from_millis(100) } else { Duration::from_secs(1) });
@@ -473,7 +484,7 @@ impl eframe::App for App {
     if let Some(task) = &self.start_task {
         match task.try_recv() {
             Ok(Ok(mut started)) => { self.child = started.child.take(); self.capture_child = started.capture.take(); self.output = started.output.take(); self.portal_status = started.portal_status.take(); if let Some(preview) = started.preview.take() { self.preview = Some(preview); self.preview_error.clear(); } self.started = if self.portal_status.is_some() { None } else { Some(Instant::now()) }; self.paused = None; self.paused_total = Duration::ZERO; self.output_size = 0; self.status = if self.portal_status.is_some() { "Ожидание разрешения на захват экрана…".into() } else { "Запись запущена".into() }; self.start_task = None; }
-            Ok(Err(error)) => { self.status = error; self.start_task = None; if env::var_os("WAYLAND_DISPLAY").is_some() && self.preview_enabled { self.start_preview(); } }
+            Ok(Err(error)) => { self.last_error = error.clone(); self.status = error; self.start_task = None; if env::var_os("WAYLAND_DISPLAY").is_some() && self.preview_enabled { self.start_preview(); } }
             Err(mpsc::TryRecvError::Disconnected) => { self.status = "Не удалось подготовить запись".into(); self.start_task = None; if env::var_os("WAYLAND_DISPLAY").is_some() && self.preview_enabled { self.start_preview(); } }
             Err(mpsc::TryRecvError::Empty) => {}
         }
@@ -481,7 +492,8 @@ impl eframe::App for App {
     if self.finalizer.as_ref().map_or(false, |worker| worker.is_finished()) {
         if let Some(worker) = self.finalizer.take() { let _ = worker.join(); }
         let error = self.finalization_error.lock().ok().and_then(|mut error| error.take());
-        self.status = if self.forced_finalization.load(Ordering::Acquire) { "Процесс завершён принудительно. Проверьте файл записи.".into() } else { error.unwrap_or_else(|| "Запись остановлена.".into()) };
+        self.status = if self.forced_finalization.load(Ordering::Acquire) { "Процесс завершён принудительно. Проверьте файл записи.".into() } else { error.clone().unwrap_or_else(|| "Запись остановлена. Проверьте воспроизведение файла.".into()) };
+        if self.forced_finalization.load(Ordering::Acquire) || error.is_some() { self.last_error = self.status.clone(); }
         self.gallery_refresh = Instant::now() - Duration::from_secs(10);
         if env::var_os("WAYLAND_DISPLAY").is_some() && self.preview_enabled && self.preview.is_none() && self.preview_retiring.is_none() { self.start_preview(); }
     }
@@ -697,7 +709,30 @@ impl eframe::App for App {
         else if self.start_task.is_some() { ui.label("Подготовка записи…"); }
         else if self.finalizer.is_some() { ui.label("Завершение записи…"); }
         else if self.child.is_none() { if ui.add_enabled(!self.updating && self.devices_task.is_none(), egui::Button::new(egui::RichText::new(if self.stream { "Начать трансляцию" } else { "Начать запись" }).strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(88, 100, 219)).min_size(egui::vec2(180., 36.))).clicked() { self.start(); } }
-        else { ui.horizontal(|ui| { if ui.button(if self.paused.is_some() { "Продолжить" } else { "Пауза" }).clicked() { self.toggle_pause(); } if ui.add(egui::Button::new(egui::RichText::new("Остановить").strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(169, 65, 91))).clicked() { self.stop(); } }); }
+        else { ui.horizontal(|ui| { if ui.add_enabled(self.portal_status.is_none(), egui::Button::new(if self.paused.is_some() { "Продолжить" } else { "Пауза" })).clicked() { self.toggle_pause(); } if ui.add(egui::Button::new(egui::RichText::new("Остановить").strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(169, 65, 91))).clicked() { self.stop(); } }); }
+        if self.portal_status.is_some() { ui.small("Пауза в записи через портал временно отключена: её синхронизация ещё не проверена."); }
+        ui.separator();
+        egui::CollapsingHeader::new("Диагностика записи").show(ui, |ui| {
+            let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
+            ui.label(if wayland && !self.wayland_legacy { "Захват: портал KDE / PipeWire; экран или окно выбирается в системном диалоге." } else if wayland { "Захват: совместимость wf-recorder." } else { "Захват: X11 / FFmpeg." });
+            ui.label(format!("Разрешение: {}; цель: {} кадр/с", if self.output_height == 0 { "исходное".to_owned() } else { format!("{}p", self.output_height) }, self.target_fps));
+            ui.label(if wayland && !self.wayland_legacy { "Кодировщик: программный H.264 (x264). VA-API для портала не проверен." } else { "Кодировщик: выбирается при запуске." });
+            if let Some(portal) = &self.portal_status {
+                if let Ok(stage) = portal.stage.lock() { ui.label(format!("Проверка: {}", *stage)); }
+                if portal.fps_ready.load(Ordering::Acquire) {
+                    ui.label(format!("Захват: {:.1}; после кодирования: {:.1} кадр/с", f32::from_bits(portal.input_fps.load(Ordering::Relaxed)), f32::from_bits(portal.fps.load(Ordering::Relaxed))));
+                    ui.small(format!("Сброшено ограничителем частоты: {}. Потери в других очередях не измерены; частота буферов не подтверждает уникальность кадров.", portal.rate_dropped.load(Ordering::Relaxed)));
+                }
+            } else { ui.small("Доступность портала и плагинов проверяется при запуске записи."); }
+            ui.label(format!("Предпросмотр: {:.1} кадр/с", self.preview_fps));
+            if !self.last_error.is_empty() { ui.colored_label(egui::Color32::YELLOW, format!("Последняя ошибка: {}", self.last_error)); }
+            if ui.button("Открыть журнал записи").clicked() {
+                let log = self.directory.join("nexora-rec.log");
+                if !log.is_file() { self.status = "Журнал записи пока не создан.".into(); }
+                else if self.studio_children.len() >= 16 { self.status = "Слишком много открытых внешних приложений.".into(); }
+                else { match Command::new("xdg-open").arg(log).spawn() { Ok(child) => self.studio_children.push(child), Err(e) => self.status = format!("Не удалось открыть журнал: {e}") } }
+            }
+        });
         ui.separator();
         egui::CollapsingHeader::new("Приватность во время трансляции").show(ui, |ui| {
             ui.colored_label(egui::Color32::from_rgb(255, 193, 105), "Скрытие экрана для зрителей пока не поддерживается.");
@@ -775,7 +810,7 @@ impl eframe::App for App {
         ui.add_space(6.);
         if self.child.is_some() && self.portal_status.is_none() { ui.small("Фактическая частота записи для этого режима недоступна."); }
         if let Some(portal) = &self.portal_status { if self.started.is_some() {
-            if portal.fps_ready.load(Ordering::Acquire) { let fps = f32::from_bits(portal.fps.load(Ordering::Relaxed)); ui.label(format!("Запись: {:.1} кадр/с", fps)); if self.paused.is_none() && fps < self.target_fps as f32 * 0.85 { ui.colored_label(egui::Color32::YELLOW, "Фактическая частота ниже заданной. Проверьте нагрузку и частоту экрана."); } }
+            if portal.fps_ready.load(Ordering::Acquire) { let fps = f32::from_bits(portal.fps.load(Ordering::Relaxed)); ui.label(format!("Запись: {:.1} кадр/с", fps)); if self.paused.is_none() && fps < self.target_fps as f32 * 0.85 { ui.colored_label(egui::Color32::YELLOW, "Частота ниже заданной. Попробуйте снизить разрешение, качество или выбрать 30 кадр/с."); } }
             else { ui.label("Частота записи: измерение…"); }
         } }
         if let Some(started) = self.started { let elapsed = self.paused.map(|p| p.duration_since(started)).unwrap_or_else(|| started.elapsed()).saturating_sub(self.paused_total); let s = elapsed.as_secs(); ui.heading(format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)); if self.output.is_some() { ui.label(format!("Размер: {:.1} МиБ", self.output_size as f64 / 1_048_576.)); } }
@@ -1431,14 +1466,20 @@ fn start_portal_recording(output: &Path, desktop: Option<(&str, f32)>, mic: Opti
     let stdout = match child.stdout.take() { Some(v) => v, None => { terminate(&mut child); return Err("Нет потока предпросмотра".into()); } };
     let stderr = match child.stderr.take() { Some(v) => v, None => { terminate(&mut child); return Err("Нет журнала захвата".into()); } };
     let log = match fs::File::create(logdir.join("nexora-rec.log")) { Ok(f) => f, Err(e) => { terminate(&mut child); return Err(e.to_string()); } };
-    let status = Arc::new(PortalStatus { ready: AtomicBool::new(false), stderr_done: AtomicBool::new(false), fps_ready: AtomicBool::new(false), fps: AtomicU32::new(0f32.to_bits()), desktop_ready: AtomicBool::new(false), mic_ready: AtomicBool::new(false), desktop_peak: AtomicU32::new(0f32.to_bits()), mic_peak: AtomicU32::new(0f32.to_bits()), error: Mutex::new(None) });
+    let status = Arc::new(PortalStatus { ready: AtomicBool::new(false), stderr_done: AtomicBool::new(false), fps_ready: AtomicBool::new(false), fps: AtomicU32::new(0f32.to_bits()), input_fps: AtomicU32::new(0f32.to_bits()), rate_dropped: AtomicU64::new(0), stage: Mutex::new("Ожидание запуска".into()), desktop_ready: AtomicBool::new(false), mic_ready: AtomicBool::new(false), desktop_peak: AtomicU32::new(0f32.to_bits()), mic_peak: AtomicU32::new(0f32.to_bits()), error: Mutex::new(None) });
     let status_copy = status.clone();
     thread::spawn(move || {
         let mut log = log;
         for line in BufReader::new(stderr).lines() {
             let Ok(line) = line else { break };
             if line == "NEXORA_READY" { status_copy.ready.store(true, Ordering::Release); }
-            else if let Some(value) = line.strip_prefix("NEXORA_FPS:") { if let Ok(fps) = value.parse::<f32>() { status_copy.fps.store(fps.to_bits(), Ordering::Relaxed); status_copy.fps_ready.store(true, Ordering::Release); } }
+            else if let Some(value) = line.strip_prefix("NEXORA_FPS:") {
+                let values: Vec<_> = value.split(':').collect();
+                if values.len() == 3 { if let (Ok(fps), Ok(input), Ok(dropped)) = (values[0].parse::<f32>(), values[1].parse::<f32>(), values[2].parse::<u64>()) {
+                    status_copy.fps.store(fps.to_bits(), Ordering::Relaxed); status_copy.input_fps.store(input.to_bits(), Ordering::Relaxed); status_copy.rate_dropped.store(dropped, Ordering::Relaxed); status_copy.fps_ready.store(true, Ordering::Release);
+                } }
+            }
+            else if let Some(stage) = line.strip_prefix("NEXORA_STAGE:") { if let Ok(mut current) = status_copy.stage.lock() { *current = stage.to_owned(); } }
             else if let Some(level) = line.strip_prefix("NEXORA_LEVEL:") {
                 if let Some((source, value)) = level.split_once(':') { if let Ok(db) = value.parse::<f32>() {
                     let peak = if db.is_finite() { 10f32.powf(db / 20.) } else { 0. };
@@ -1446,7 +1487,7 @@ fn start_portal_recording(output: &Path, desktop: Option<(&str, f32)>, mic: Opti
                 } }
             }
             else if let Some(error) = line.strip_prefix("NEXORA_ERROR:") { if let Ok(mut slot) = status_copy.error.lock() { *slot = Some(error.to_owned()); } }
-            if !line.starts_with("NEXORA_") || line.starts_with("NEXORA_ERROR:") { let _ = writeln!(log, "{line}"); }
+            if !line.starts_with("NEXORA_") || line.starts_with("NEXORA_ERROR:") || line.starts_with("NEXORA_STAGE:") { let _ = writeln!(log, "{line}"); }
         }
         status_copy.stderr_done.store(true, Ordering::Release);
     });
