@@ -141,6 +141,36 @@ class PortalPipelineTests(unittest.TestCase):
         self.assertEqual(capture.result, 0)
         capture.loop.quit.assert_called_once()
 
+    def test_portal_response_accepts_optional_user_data(self):
+        capture = self.capture(True)
+        capture.sequence = 0
+        capture.session = None
+        capture.request_subscription = None
+        capture.request = None
+        callbacks = []
+        class Bus:
+            def get_unique_name(self): return ":1.25"
+            def signal_subscribe(self, *args):
+                callbacks.append(args[-1])
+                return 42
+            def signal_unsubscribe(self, subscription):
+                self.unsubscribed = subscription
+            def call_sync(self, *_args):
+                return types.SimpleNamespace(unpack=lambda: ("/org/freedesktop/portal/desktop/request/1_25/nexora_{}_1".format(self_pid),))
+        self_pid = self.module.os.getpid()
+        capture.bus = Bus()
+        self.module.Gio.DBusSignalFlags = types.SimpleNamespace(NONE=0)
+        self.module.Gio.DBusCallFlags = types.SimpleNamespace(NONE=0)
+        self.module.GLib.Variant = lambda *_args: None
+        self.module.GLib.VariantType = types.SimpleNamespace(new=lambda _value: None)
+        on_response = mock.Mock()
+        capture.request_portal("CreateSession", {}, on_response)
+        result = types.SimpleNamespace(unpack=lambda: (0, {"session_handle": "session"}))
+        callbacks[0](None, None, None, None, None, result, None)
+        on_response.assert_called_once_with({"session_handle": "session"})
+        self.assertEqual(capture.bus.unsubscribed, 42)
+        self.assertIsNone(capture.request_subscription)
+
     def test_revoked_session_reports_failure(self):
         capture = self.capture(False)
         capture.stopping = False

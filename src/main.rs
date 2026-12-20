@@ -718,6 +718,10 @@ impl eframe::App for App {
         else if self.child.is_none() { if ui.add_enabled(!self.updating && self.devices_task.is_none(), egui::Button::new(egui::RichText::new(if self.stream { "Начать трансляцию" } else { "Начать запись" }).strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(88, 100, 219)).min_size(egui::vec2(180., 36.))).clicked() { self.start(); } }
         else { ui.horizontal(|ui| { if ui.add_enabled(self.portal_status.is_none(), egui::Button::new(if self.paused.is_some() { "Продолжить" } else { "Пауза" })).clicked() { self.toggle_pause(); } if ui.add(egui::Button::new(egui::RichText::new("Остановить").strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(169, 65, 91))).clicked() { self.stop(); } }); }
         if self.portal_status.is_some() { ui.small("Пауза в записи через портал временно отключена: её синхронизация ещё не проверена."); }
+        if self.child.is_none() && !self.last_error.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(255, 150, 150), format!("Ошибка записи: {}", self.last_error));
+            ui.small("Подробности: «Диагностика записи» → «Открыть журнал записи». Журнал перезаписывается при следующем запуске.");
+        }
         ui.separator();
         egui::CollapsingHeader::new("Диагностика записи").show(ui, |ui| {
             let wayland = env::var_os("WAYLAND_DISPLAY").is_some();

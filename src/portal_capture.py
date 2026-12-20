@@ -93,7 +93,7 @@ class Capture:
         sender = self.bus.get_unique_name().lstrip(":").replace(".", "_")
         request_path = "/org/freedesktop/portal/desktop/request/{}/{}".format(sender, token)
 
-        def response(_connection, _sender, _path, _interface, _signal, value):
+        def response(_connection, _sender, _path, _interface, _signal, value, *_user_data):
             if self.request_subscription is not None:
                 self.bus.signal_unsubscribe(self.request_subscription)
                 self.request_subscription = None
@@ -152,6 +152,7 @@ class Capture:
         message("NEXORA_STAGE:Сессия портала создана; выберите экран или окно.")
         options = {"types": GLib.Variant("u", 3), "multiple": GLib.Variant("b", False),
                    "cursor_mode": GLib.Variant("u", 2)}
+        message("NEXORA_STAGE:Портал: выбор источника.")
         self.request_portal("SelectSources", options, self.selected)
 
     def session_closed(self, *_args):
@@ -159,6 +160,7 @@ class Capture:
             self.fail("Системный портал закрыл сеанс захвата. Экран отключён или доступ отозван; проверьте файл записи.")
 
     def selected(self, _result):
+        message("NEXORA_STAGE:Портал: ожидание выбора экрана или окна.")
         self.request_portal("Start", {}, self.granted)
 
     def granted(self, result):
