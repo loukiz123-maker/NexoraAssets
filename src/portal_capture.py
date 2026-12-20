@@ -29,7 +29,7 @@ except (ImportError, ValueError) as exc:
 PLUGIN_PACKAGES = {
     "pipewiresrc": "gst-plugin-pipewire", "matroskamux": "gst-plugins-good",
     "mp4mux": "gst-plugins-good", "pulsesrc": "gst-plugins-good", "level": "gst-plugins-good",
-    "x264enc": "gst-plugins-ugly", "h264parse": "gst-plugins-bad", "aacparse": "gst-plugins-bad",
+    "x264enc": "gst-plugins-ugly", "h264parse": "gst-plugins-bad-libs", "aacparse": "gst-plugins-good",
     "avenc_aac": "gst-libav", "videorate": "gst-plugins-base", "videoscale": "gst-plugins-base",
     "videoconvert": "gst-plugins-base", "audioconvert": "gst-plugins-base",
     "audioresample": "gst-plugins-base", "volume": "gst-plugins-base",
@@ -49,7 +49,7 @@ def check_plugins(args):
     missing = sorted(name for name in required if Gst.ElementFactory.find(name) is None)
     if missing:
         packages = sorted({PLUGIN_PACKAGES.get(name, "gstreamer") for name in missing})
-        raise RuntimeError("Не найдены компоненты GStreamer: {}. Установите пакеты: {}.".format(", ".join(missing), ", ".join(packages)))
+        raise RuntimeError("Не найдены или не загрузились компоненты GStreamer: {}. Для Arch/CachyOS проверьте пакеты: {}.".format(", ".join(missing), ", ".join(packages)))
 
 
 def check_storage(output):

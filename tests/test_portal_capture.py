@@ -260,6 +260,23 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         with self.assertRaisesRegex(RuntimeError, "avenc_aac.*gst-libav"):
             self.module.check_plugins(capture.args)
 
+    def test_screenshot_plugins_are_from_good_package_on_arch(self):
+        self.missing = {"aacparse", "level", "matroskamux", "pulsesrc"}
+        capture = self.capture(False)
+        capture.args.desktop = "test.monitor"
+        with self.assertRaises(RuntimeError) as error:
+            self.module.check_plugins(capture.args)
+        text = str(error.exception)
+        for plugin in sorted(self.missing):
+            self.assertIn(plugin, text)
+        self.assertIn("gst-plugins-good", text)
+        self.assertNotIn("gst-plugins-bad", text)
+
+    def test_h264_parser_arch_hint(self):
+        self.missing = {"h264parse"}
+        with self.assertRaisesRegex(RuntimeError, "h264parse.*gst-plugins-bad-libs"):
+            self.module.check_plugins(self.capture(False).args)
+
     def test_preflight_checks_audio_plugins_for_each_input(self):
         self.missing = {"pulsesrc"}
         for desktop, mic in (("monitor", ""), ("", "mic"), ("monitor", "mic")):
