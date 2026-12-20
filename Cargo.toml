@@ -1,9 +1,7 @@
 [package]
-name = "nexora-rec"
+name = "nexora-assets"
 version = "0.1.0"
 edition = "2021"
+description = "Локальная библиотека материалов для монтажа"
 
 [dependencies]
-eframe = "0.27"
-egui-phosphor = "0.5"
-libc = "0.2"
