@@ -610,10 +610,11 @@ impl eframe::App for App {
         }
         if self.updating { ui.label("Установка обновления…"); }
     }); ui.add_space(7.); });
-    egui::TopBottomPanel::bottom("studio_panels").resizable(true).default_height(260.).min_height(180.).max_height(420.).show(ctx, |ui| {
-        ui.columns(4, |columns| {
-            columns[0].colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("СЦЕНЫ").strong());
-            egui::ScrollArea::vertical().id_source("scene_controls").show(&mut columns[0], |ui| {
+    // The canvas remains central; scenes and sources are stacked on the left,
+    // while mixer and recording controls sit below it, as in a studio layout.
+    egui::SidePanel::left("studio_sources").resizable(true).default_width(280.).min_width(220.).max_width(400.).show(ctx, |ui| {
+            ui.colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("СЦЕНЫ").strong());
+            egui::ScrollArea::vertical().id_source("scene_controls").max_height((ui.available_height() * 0.43).max(80.)).show(ui, |ui| {
             ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() && !self.restore_scene, |ui| {
                 let mut selected = None;
                 for (index, scene) in self.scenes.iter().enumerate() { if ui.selectable_label(index == self.scene_index, &scene.name).clicked() { selected = Some(index); } }
@@ -644,8 +645,9 @@ impl eframe::App for App {
                 else { ui.small("Сцены сохраняются автоматически. Доступ к экрану портал может запрашивать снова."); }
             });
             });
-            columns[1].colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("ИСТОЧНИКИ").strong());
-            egui::ScrollArea::vertical().id_source("source_controls").show(&mut columns[1], |ui| {
+            ui.separator();
+            ui.colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("ИСТОЧНИКИ").strong());
+            egui::ScrollArea::vertical().id_source("source_controls").max_height(ui.available_height()).show(ui, |ui| {
                 ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() && !self.updating, |ui| {
             ui.heading("Источник изображения");
             if ui.checkbox(&mut self.preview_enabled, "Показывать предпросмотр").changed() {
@@ -684,8 +686,11 @@ impl eframe::App for App {
             });
                 });
             });
-            columns[2].colored_label(egui::Color32::from_rgb(116, 220, 198), egui::RichText::new("МИКШЕР ЗВУКА").strong());
-            egui::ScrollArea::vertical().id_source("mixer_controls").show(&mut columns[2], |ui| {
+    });
+    egui::TopBottomPanel::bottom("studio_panels").resizable(true).default_height(260.).min_height(180.).max_height(420.).show(ctx, |ui| {
+        ui.columns(2, |columns| {
+            columns[0].colored_label(egui::Color32::from_rgb(116, 220, 198), egui::RichText::new("МИКШЕР ЗВУКА").strong());
+            egui::ScrollArea::vertical().id_source("mixer_controls").show(&mut columns[0], |ui| {
                 ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() && !self.updating, |ui| {
             if self.sources.is_empty() && self.devices_task.is_none() {
                 ui.colored_label(egui::Color32::from_rgb(255, 193, 105), "Аудиоустройства не найдены. Проверьте PipeWire/PulseAudio и обновите список.");
@@ -704,8 +709,8 @@ impl eframe::App for App {
             ui.small("Если подходящее устройство не определилось, выберите его вручную перед включением источника.");
                 });
             });
-            columns[3].colored_label(egui::Color32::from_rgb(255, 173, 184), egui::RichText::new("УПРАВЛЕНИЕ").strong());
-            egui::ScrollArea::vertical().id_source("record_controls").show(&mut columns[3], |ui| {
+            columns[1].colored_label(egui::Color32::from_rgb(255, 173, 184), egui::RichText::new("УПРАВЛЕНИЕ").strong());
+            egui::ScrollArea::vertical().id_source("record_controls").show(&mut columns[1], |ui| {
                 ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && !self.updating, |ui| {
                     ui.add_enabled_ui(env::var_os("WAYLAND_DISPLAY").is_none(), |ui| { ui.checkbox(&mut self.stream, "Трансляция RTMP (X11)"); });
                     if env::var_os("WAYLAND_DISPLAY").is_some() { ui.small("Трансляция на Wayland пока не поддерживается."); }
