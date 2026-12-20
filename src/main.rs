@@ -235,9 +235,16 @@ impl Default for App {
         let (devices_tx, devices_rx) = mpsc::sync_channel(1);
         let cancel = shutdown.clone();
         let devices_worker = Some(thread::spawn(move || { let _ = devices_tx.send(sources_with_cancel(&cancel)); }));
-        let (preview_tx, preview_rx) = mpsc::sync_channel(1);
-        let cancel = shutdown.clone(); let wayland_preview_running = Arc::new(AtomicBool::new(false)); let gate = wayland_preview_running.clone();
-        let preview_worker = Some(thread::spawn(move || { let _ = preview_tx.send(Preview::start(&cancel, gate)); }));
+        // On Wayland do not open a portal session until the user asks for one.
+        // A separate idle preview would otherwise prompt once here and again for recording.
+        let wayland_preview_running = Arc::new(AtomicBool::new(false));
+        let (preview_task, preview_worker) = if env::var_os("WAYLAND_DISPLAY").is_some() {
+            (None, None)
+        } else {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let cancel = shutdown.clone(); let gate = wayland_preview_running.clone();
+            (Some(rx), Some(thread::spawn(move || { let _ = tx.send(Preview::start(&cancel, gate)); })))
+        };
         let source_dir = env::var_os("NEXORAREC_SOURCE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
         let update_available = Arc::new(AtomicBool::new(false));
         let update_stop = Arc::new(AtomicBool::new(false));
@@ -252,7 +259,7 @@ impl Default for App {
             Err(e) => (vec![default_scene], 0, Some(format!("Не удалось загрузить сцены: {e}. Файл не будет перезаписан.")), false, String::new()),
         };
         let initial_name = scenes[scene_index].name.clone(); let initial_mode = scenes[scene_index].mode;
-        Self { start_task: None, replay_task: None, preview_task: Some(preview_rx), devices_task: Some(devices_rx), start_worker: None, replay_worker: None, preview_worker, devices_worker, shutdown, update_stop, update_cancel: Arc::new(AtomicBool::new(false)), update_thread, update_job: None, preview_enabled: true, meters_enabled: true, wayland_legacy: false, wayland_preview_running, pending_recording: false,
+        Self { start_task: None, replay_task: None, preview_task, devices_task: Some(devices_rx), start_worker: None, replay_worker: None, preview_worker, devices_worker, shutdown, update_stop, update_cancel: Arc::new(AtomicBool::new(false)), update_thread, update_job: None, preview_enabled: true, meters_enabled: true, wayland_legacy: false, wayland_preview_running, pending_recording: false,
             gallery_before: None, gallery: Vec::new(), gallery_truncated: false, gallery_task: None, gallery_refresh: Instant::now() - Duration::from_secs(10),
             size_refresh: Instant::now() - Duration::from_secs(1), size_task: None, output_size: 0,
             studio_children: Vec::new(), studio_poll: Instant::now(),
@@ -444,7 +451,7 @@ impl eframe::App for App {
     if self.preview_retiring.as_ref().map_or(false, |h| h.is_finished()) {
         if let Some(h) = self.preview_retiring.take() { let _ = h.join(); }
         if self.pending_recording { self.pending_recording = false; self.start(); }
-        else if self.preview_enabled && !self.updating && self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() { self.start_preview(); }
+        else if env::var_os("WAYLAND_DISPLAY").is_none() && self.preview_enabled && !self.updating && self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() { self.start_preview(); }
     }
     if self.replay_retiring.as_ref().map_or(false, |h| h.is_finished()) { if let Some(h) = self.replay_retiring.take() { let _ = h.join(); } }
     if let Some(task) = &self.devices_task {
@@ -484,8 +491,8 @@ impl eframe::App for App {
     if let Some(task) = &self.start_task {
         match task.try_recv() {
             Ok(Ok(mut started)) => { self.child = started.child.take(); self.capture_child = started.capture.take(); self.output = started.output.take(); self.portal_status = started.portal_status.take(); if let Some(preview) = started.preview.take() { self.preview = Some(preview); self.preview_error.clear(); } self.started = if self.portal_status.is_some() { None } else { Some(Instant::now()) }; self.paused = None; self.paused_total = Duration::ZERO; self.output_size = 0; self.status = if self.portal_status.is_some() { "Ожидание разрешения на захват экрана…".into() } else { "Запись запущена".into() }; self.start_task = None; }
-            Ok(Err(error)) => { self.last_error = error.clone(); self.status = error; self.start_task = None; if env::var_os("WAYLAND_DISPLAY").is_some() && self.preview_enabled { self.start_preview(); } }
-            Err(mpsc::TryRecvError::Disconnected) => { self.status = "Не удалось подготовить запись".into(); self.start_task = None; if env::var_os("WAYLAND_DISPLAY").is_some() && self.preview_enabled { self.start_preview(); } }
+            Ok(Err(error)) => { self.last_error = error.clone(); self.status = error; self.start_task = None; }
+            Err(mpsc::TryRecvError::Disconnected) => { self.status = "Не удалось подготовить запись".into(); self.start_task = None; }
             Err(mpsc::TryRecvError::Empty) => {}
         }
     }
@@ -495,7 +502,6 @@ impl eframe::App for App {
         self.status = if self.forced_finalization.load(Ordering::Acquire) { "Процесс завершён принудительно. Проверьте файл записи.".into() } else { error.clone().unwrap_or_else(|| "Запись остановлена. Проверьте воспроизведение файла.".into()) };
         if self.forced_finalization.load(Ordering::Acquire) || error.is_some() { self.last_error = self.status.clone(); }
         self.gallery_refresh = Instant::now() - Duration::from_secs(10);
-        if env::var_os("WAYLAND_DISPLAY").is_some() && self.preview_enabled && self.preview.is_none() && self.preview_retiring.is_none() { self.start_preview(); }
     }
     if let Some(task) = &self.gallery_task {
         match task.try_recv() {
@@ -554,7 +560,7 @@ impl eframe::App for App {
         if let Some(job) = self.update_job.take() { let _ = job.join(); }
         self.update_stop.store(false, Ordering::Release);
         self.update_thread = Some(start_update_check(self.source_dir.clone(), self.update_available.clone(), self.update_stop.clone()));
-        if self.preview_enabled { self.start_preview(); }
+        if self.preview_enabled && env::var_os("WAYLAND_DISPLAY").is_none() { self.start_preview(); }
     }
     let replay_exited = self.replay.as_mut().and_then(|r| r.child.try_wait().ok().flatten());
     if let Some(code) = replay_exited { self.status = format!("Буфер повтора остановлен: {code}. См. nexora-replay.log и nexora-wayland.log в папке записей"); self.stop_replay(); }
@@ -643,8 +649,9 @@ impl eframe::App for App {
                 ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() && !self.updating, |ui| {
             ui.heading("Источник изображения");
             if ui.checkbox(&mut self.preview_enabled, "Показывать предпросмотр").changed() {
-                if self.preview_enabled { self.start_preview(); }
-                else { self.stop_preview(); }
+                if self.preview_enabled {
+                    if env::var_os("WAYLAND_DISPLAY").is_none() { self.start_preview(); }
+                } else { self.stop_preview(); }
             }
             let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
             ui.selectable_value(&mut self.mode, Mode::Screen, if wayland && !self.wayland_legacy { "Экран или окно (портал)" } else { "Весь экран" });
@@ -800,8 +807,8 @@ impl eframe::App for App {
                     ui.vertical_centered(|ui| {
                         ui.heading("Предпросмотр экрана");
                         ui.add_space(8.);
-                        ui.label(if !self.preview_error.is_empty() { &self.preview_error } else if !self.preview_enabled { "Предпросмотр выключен" } else { "Ожидание изображения и разрешения портала…" });
-                        if self.preview.is_none() && self.preview_task.is_none() && self.child.is_none() && self.start_task.is_none() && !self.pending_recording && ui.button("Повторить предпросмотр").clicked() { self.preview_enabled = true; self.preview_error.clear(); self.start_preview(); }
+                        ui.label(if !self.preview_error.is_empty() { &self.preview_error } else if !self.preview_enabled { "Предпросмотр выключен" } else if env::var_os("WAYLAND_DISPLAY").is_some() && self.child.is_none() && self.start_task.is_none() { "Предпросмотр появится во время записи. Для отдельного просмотра потребуется разрешение." } else { "Ожидание изображения и разрешения портала…" });
+                        if self.preview.is_none() && self.preview_task.is_none() && self.child.is_none() && self.start_task.is_none() && !self.pending_recording && ui.button("Открыть отдельный предпросмотр").clicked() { self.preview_enabled = true; self.preview_error.clear(); self.start_preview(); }
                     });
                 }
             });

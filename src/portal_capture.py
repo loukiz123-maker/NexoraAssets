@@ -197,7 +197,7 @@ class Capture:
                     raise RuntimeError("Не удалось соединить компоненты {} и {}".format(left.get_name(), right.get_name()))
 
         def capped_queue(buffers):
-            return element("queue", max_size_buffers=buffers, max_size_bytes=64 * 1024 * 1024,
+            return element("queue", max_size_buffers=buffers, max_size_bytes=16 * 1024 * 1024,
                            max_size_time=0, leaky=2)
 
         src = element("pipewiresrc", path=str(node_id), fd=self.fd, do_timestamp=True)
@@ -219,7 +219,7 @@ class Capture:
             Gst.util_set_object_arg(encoder, "speed-preset", "ultrafast")
             Gst.util_set_object_arg(encoder, "tune", "zerolatency")
             parser = element("h264parse")
-            link(tee, capped_queue(8), element("videoconvert"), element("videoscale", add_borders=True), rate, target, encoder, parser, mux)
+            link(tee, capped_queue(2), element("videoconvert"), element("videoscale", add_borders=True), rate, target, encoder, parser, mux)
             parser.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.video_buffer)
 
         if not self.args.no_preview:

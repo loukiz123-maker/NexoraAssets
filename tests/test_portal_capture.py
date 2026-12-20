@@ -105,6 +105,14 @@ class PortalPipelineTests(unittest.TestCase):
         self.assertTrue(any("framerate=30/1" in cap for cap in caps))
         self.assertTrue(any("format=RGBA" in cap and "framerate" not in cap for cap in caps))
 
+    def test_queues_are_bounded_for_recording_and_preview(self):
+        self.capture(False).create_pipeline(5)
+        queues = [element for element in self.elements if element.kind == "queue"]
+        self.assertEqual(len(queues), 2)
+        self.assertEqual([q.properties["max-size-buffers"] for q in queues], [2, 1])
+        self.assertTrue(all(q.properties["max-size-bytes"] == 16 * 1024 * 1024 for q in queues))
+        self.assertTrue(all(q.properties["leaky"] == 2 for q in queues))
+
     def test_preview_throttle_drops_only_preview_buffers(self):
         capture = self.capture(True)
         capture.next_preview_time = 0.0
