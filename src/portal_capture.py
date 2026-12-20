@@ -1,0 +1,327 @@
+"""Capture one portal-granted PipeWire stream for recording and preview.
+
+The Rust parent consumes fixed-size RGBA preview frames from stdout, sends q on
+stdin for EOS, and reads status lines from stderr. No shell is involved.
+"""
+import argparse
+import os
+import queue
+import sys
+import threading
+import time
+
+
+def message(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+try:
+    import gi
+    gi.require_version("Gst", "1.0")
+    gi.require_version("GstApp", "1.0")
+    from gi.repository import Gio, GLib, Gst, GstApp
+except (ImportError, ValueError) as exc:
+    message("NEXORA_ERROR:Не удалось загрузить Python GObject/GStreamer: " + str(exc))
+    sys.exit(1)
+
+
+class Capture:
+    def __init__(self, args):
+        self.args = args
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.session = None
+        self.request = None
+        self.request_subscription = None
+        self.fd = None
+        self.pipeline = None
+        self.count = 0
+        self.last_count = 0
+        self.last_time = time.monotonic()
+        self.ready = False
+        self.stopping = False
+        self.result = 1
+        self.frames = queue.Queue(maxsize=1)
+        self.sequence = 0
+
+    def request_portal(self, method, parameters, on_response):
+        self.sequence += 1
+        token = "nexora_{}_{}".format(os.getpid(), self.sequence)
+        parameters["handle_token"] = GLib.Variant("s", token)
+        sender = self.bus.get_unique_name().lstrip(":").replace(".", "_")
+        request_path = "/org/freedesktop/portal/desktop/request/{}/{}".format(sender, token)
+
+        def response(_connection, _sender, _path, _interface, _signal, value):
+            if self.request_subscription is not None:
+                self.bus.signal_unsubscribe(self.request_subscription)
+                self.request_subscription = None
+            self.request = None
+            code, result = value.unpack()
+            if code:
+                self.fail("Доступ к экрану отклонён или отменён (код {}).".format(code))
+                return
+            try:
+                on_response(result)
+            except Exception as exc:
+                self.fail("Ошибка портала: " + str(exc))
+
+        self.request_subscription = self.bus.signal_subscribe(
+            "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request",
+            "Response", request_path, None, Gio.DBusSignalFlags.NONE, response,
+        )
+        try:
+            if method == "CreateSession":
+                params = GLib.Variant("(a{sv})", (parameters,))
+            elif method == "SelectSources":
+                params = GLib.Variant("(oa{sv})", (self.session, parameters))
+            else:
+                params = GLib.Variant("(osa{sv})", (self.session, "", parameters))
+            value = self.bus.call_sync(
+                "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.ScreenCast", method, params,
+                GLib.VariantType.new("(o)"), Gio.DBusCallFlags.NONE, 10000, None,
+            )
+            self.request = value.unpack()[0]
+            if self.request != request_path:
+                raise RuntimeError("Портал вернул неожиданный идентификатор запроса")
+        except Exception:
+            if self.request_subscription is not None:
+                self.bus.signal_unsubscribe(self.request_subscription)
+                self.request_subscription = None
+            raise
+
+    def start(self):
+        options = {"session_handle_token": GLib.Variant("s", "nexora_session_{}".format(os.getpid()))}
+        try:
+            self.request_portal("CreateSession", options, self.created)
+            threading.Thread(target=self.read_commands, daemon=True).start()
+            threading.Thread(target=self.write_frames, daemon=True).start()
+            GLib.timeout_add_seconds(1, self.report)
+            self.loop.run()
+            return self.result
+        finally:
+            self.cleanup()
+
+    def created(self, result):
+        self.session = result["session_handle"]
+        options = {"types": GLib.Variant("u", 3), "multiple": GLib.Variant("b", False),
+                   "cursor_mode": GLib.Variant("u", 2)}
+        self.request_portal("SelectSources", options, self.selected)
+
+    def selected(self, _result):
+        self.request_portal("Start", {}, self.granted)
+
+    def granted(self, result):
+        streams = result.get("streams", [])
+        if len(streams) != 1:
+            raise RuntimeError("Портал не предоставил один поток экрана")
+        node_id = int(streams[0][0])
+        reply, descriptors = self.bus.call_with_unix_fd_list_sync(
+            "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote",
+            GLib.Variant("(oa{sv})", (self.session, {})), GLib.VariantType.new("(h)"),
+            Gio.DBusCallFlags.NONE, 10000, None, None,
+        )
+        self.fd = descriptors.get(reply.unpack()[0])
+        self.create_pipeline(node_id)
+
+    def create_pipeline(self, node_id):
+        Gst.init(None)
+        self.pipeline = Gst.Pipeline.new("nexora")
+
+        def element(factory, name=None, **properties):
+            item = Gst.ElementFactory.make(factory, name)
+            if item is None:
+                raise RuntimeError("Не найден компонент GStreamer: " + factory)
+            for name, value in properties.items():
+                item.set_property(name.replace("_", "-"), value)
+            self.pipeline.add(item)
+            return item
+
+        def link(*items):
+            for left, right in zip(items, items[1:]):
+                if not left.link(right):
+                    raise RuntimeError("Не удалось соединить компоненты {} и {}".format(left.get_name(), right.get_name()))
+
+        def capped_queue(buffers):
+            return element("queue", max_size_buffers=buffers, max_size_bytes=0,
+                           max_size_time=0, leaky=2)
+
+        src = element("pipewiresrc", path=str(node_id), fd=self.fd, do_timestamp=True)
+        tee = element("tee")
+        link(src, tee)
+        mux = element("mp4mux" if self.args.mp4 else "matroskamux")
+        sink = element("filesink", location=self.args.output, sync=False)
+        link(mux, sink)
+
+        rate = element("videorate", drop_only=True)
+        caps = "video/x-raw,framerate={}/1".format(self.args.fps)
+        if self.args.height:
+            caps += ",width={},height={}".format(self.args.height * 16 // 9, self.args.height)
+        target = element("capsfilter", caps=Gst.Caps.from_string(caps))
+        encoder = element("x264enc", bitrate=self.args.bitrate, key_int_max=self.args.fps * 2)
+        Gst.util_set_object_arg(encoder, "speed-preset", "ultrafast")
+        Gst.util_set_object_arg(encoder, "tune", "zerolatency")
+        parser = element("h264parse")
+        link(tee, capped_queue(8), element("videoconvert"), element("videoscale", add_borders=True), rate, target, encoder, parser, mux)
+        parser.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self.video_buffer)
+
+        if not self.args.no_preview:
+            preview_rate = element("videorate", drop_only=True)
+            preview_caps = element("capsfilter", caps=Gst.Caps.from_string(
+                "video/x-raw,format=RGBA,width=640,height=360,framerate=10/1"))
+            appsink = element("appsink", emit_signals=True, max_buffers=1, drop=True, sync=False)
+            appsink.connect("new-sample", self.preview_sample)
+            link(tee, capped_queue(1), element("videoconvert"), element("videoscale"),
+                 preview_rate, preview_caps, appsink)
+
+        inputs = [("desktop", self.args.desktop, self.args.desktop_volume), ("mic", self.args.mic, self.args.mic_volume)]
+        inputs = [(kind, name, volume) for kind, name, volume in inputs if name]
+        if inputs:
+            mixer = element("audiomixer")
+            for kind, source, volume in inputs:
+                audio_caps = element("capsfilter", caps=Gst.Caps.from_string(
+                    "audio/x-raw,rate=48000,channels=2"))
+                level = element("level", name="nexora-level-" + kind, post_messages=True, interval=100000000)
+                link(element("pulsesrc", device=source, do_timestamp=True), capped_queue(8),
+                     element("audioconvert"), element("audioresample"), audio_caps,
+                     level, element("volume", volume=volume), mixer)
+            audio_encoder = element("avenc_aac", bitrate=192000)
+            link(mixer, element("audioconvert"), element("audioresample"), audio_encoder,
+                 element("aacparse"), mux)
+
+        bus = self.pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message", self.bus_message)
+        if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            raise RuntimeError("Не удалось запустить поток захвата")
+
+    def video_buffer(self, _pad, _info):
+        self.count += 1
+        if not self.ready:
+            self.ready = True
+            message("NEXORA_READY")
+        return Gst.PadProbeReturn.OK
+
+    def preview_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return Gst.FlowReturn.OK
+        buffer = sample.get_buffer()
+        success, data = buffer.map(Gst.MapFlags.READ)
+        if success:
+            try:
+                if len(data.data) == 640 * 360 * 4:
+                    frame = bytes(data.data)
+                    try:
+                        self.frames.put_nowait(frame)
+                    except queue.Full:
+                        try:
+                            self.frames.get_nowait()
+                            self.frames.put_nowait(frame)
+                        except (queue.Empty, queue.Full):
+                            pass
+            finally:
+                buffer.unmap(data)
+        return Gst.FlowReturn.OK
+
+    def write_frames(self):
+        while True:
+            frame = self.frames.get()
+            try:
+                sys.stdout.buffer.write(frame)
+                sys.stdout.buffer.flush()
+            except (BrokenPipeError, OSError):
+                return
+
+    def report(self):
+        now = time.monotonic()
+        elapsed = now - self.last_time
+        if elapsed > 0 and self.ready and not self.stopping:
+            message("NEXORA_FPS:{:.2f}".format((self.count - self.last_count) / elapsed))
+        self.last_time, self.last_count = now, self.count
+        return not self.stopping
+
+    def read_commands(self):
+        for line in sys.stdin:
+            if line.strip() == "q":
+                GLib.idle_add(self.stop)
+                return
+        GLib.idle_add(self.stop)
+
+    def bus_message(self, _bus, event):
+        if event.type == Gst.MessageType.ERROR:
+            error, details = event.parse_error()
+            self.fail("Ошибка GStreamer: {} {}".format(error, details or ""))
+        elif event.type == Gst.MessageType.ELEMENT:
+            structure = event.get_structure()
+            if structure is not None and structure.get_name() == "level":
+                name = event.src.get_name()
+                if name in ("nexora-level-desktop", "nexora-level-mic"):
+                    try:
+                        peaks = structure.get_value("peak")
+                        if peaks:
+                            message("NEXORA_LEVEL:{}:{:.2f}".format(name.rsplit("-", 1)[-1], max(peaks)))
+                    except (TypeError, ValueError):
+                        pass
+        elif event.type == Gst.MessageType.EOS:
+            self.result = 0
+            self.loop.quit()
+
+    def stop(self):
+        if self.stopping:
+            return False
+        self.stopping = True
+        if self.pipeline is not None:
+            if not self.pipeline.send_event(Gst.Event.new_eos()):
+                self.fail("Не удалось завершить поток записи")
+        else:
+            self.result = 0
+            self.loop.quit()
+        return False
+
+    def fail(self, text):
+        message("NEXORA_ERROR:" + text)
+        self.result = 1
+        self.stopping = True
+        self.loop.quit()
+
+    def cleanup(self):
+        if self.pipeline is not None:
+            self.pipeline.set_state(Gst.State.NULL)
+        if self.request_subscription is not None:
+            self.bus.signal_unsubscribe(self.request_subscription)
+        for path, interface in [(self.request, "org.freedesktop.portal.Request"),
+                                (self.session, "org.freedesktop.portal.Session")]:
+            if path:
+                try:
+                    self.bus.call_sync("org.freedesktop.portal.Desktop", path, interface,
+                                       "Close", None, None, Gio.DBusCallFlags.NONE, 1000, None)
+                except Exception:
+                    pass
+        if self.fd is not None:
+            os.close(self.fd)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--no-preview", action="store_true")
+    parser.add_argument("--mp4", action="store_true")
+    parser.add_argument("--fps", type=int, choices=[30, 60], default=60)
+    parser.add_argument("--height", type=int, choices=[0, 720, 1080, 2160], default=0)
+    parser.add_argument("--bitrate", type=int, choices=[4000, 8000, 16000], default=8000)
+    parser.add_argument("--desktop", default="")
+    parser.add_argument("--mic", default="")
+    parser.add_argument("--desktop-volume", type=float, default=1.0)
+    parser.add_argument("--mic-volume", type=float, default=1.0)
+    args = parser.parse_args()
+    try:
+        return Capture(args).start()
+    except Exception as exc:
+        message("NEXORA_ERROR:" + str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
