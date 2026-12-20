@@ -33,7 +33,7 @@ struct App {
     source_dir: PathBuf,
     update_stop: Arc<AtomicBool>, update_cancel: Arc<AtomicBool>, update_thread: Option<thread::JoinHandle<()>>,
     preview_enabled: bool, meters_enabled: bool, wayland_legacy: bool, wayland_preview_running: Arc<AtomicBool>, pending_recording: bool,
-    gallery_before: Option<PathBuf>, gallery: Vec<PathBuf>, gallery_truncated: bool, gallery_task: Option<mpsc::Receiver<GalleryResult>>, gallery_refresh: Instant,
+    gallery_open: bool, gallery_before: Option<PathBuf>, gallery: Vec<PathBuf>, gallery_truncated: bool, gallery_task: Option<mpsc::Receiver<GalleryResult>>, gallery_refresh: Instant,
     size_refresh: Instant, size_task: Option<mpsc::Receiver<u64>>, output_size: u64,
     studio_children: Vec<Child>, studio_poll: Instant,
     replay_saving: Arc<AtomicBool>, finalizer: Option<thread::JoinHandle<()>>, force_finalize: Arc<AtomicBool>, forced_finalization: Arc<AtomicBool>, finalization_error: Arc<Mutex<Option<String>>>,
@@ -260,7 +260,7 @@ impl Default for App {
         };
         let initial_name = scenes[scene_index].name.clone(); let initial_mode = scenes[scene_index].mode;
         Self { start_task: None, replay_task: None, preview_task, devices_task: Some(devices_rx), start_worker: None, replay_worker: None, preview_worker, devices_worker, shutdown, update_stop, update_cancel: Arc::new(AtomicBool::new(false)), update_thread, update_job: None, preview_enabled: true, meters_enabled: true, wayland_legacy: false, wayland_preview_running, pending_recording: false,
-            gallery_before: None, gallery: Vec::new(), gallery_truncated: false, gallery_task: None, gallery_refresh: Instant::now() - Duration::from_secs(10),
+            gallery_open: false, gallery_before: None, gallery: Vec::new(), gallery_truncated: false, gallery_task: None, gallery_refresh: Instant::now() - Duration::from_secs(10),
             size_refresh: Instant::now() - Duration::from_secs(1), size_task: None, output_size: 0,
             studio_children: Vec::new(), studio_poll: Instant::now(),
             replay_saving: Arc::new(AtomicBool::new(false)), finalizer: None, force_finalize: Arc::new(AtomicBool::new(false)), forced_finalization: Arc::new(AtomicBool::new(false)), finalization_error: Arc::new(Mutex::new(None)),
@@ -590,9 +590,10 @@ impl eframe::App for App {
             self.preview_enabled = false; self.stop_preview();
         }
     }
-    egui::TopBottomPanel::top("top").show(ctx, |ui| { ui.add_space(7.); ui.horizontal(|ui| {
-        ui.colored_label(egui::Color32::from_rgb(148, 167, 255), egui::RichText::new("NEXORA").strong().size(21.));
-        ui.heading("Rec"); ui.separator(); ui.label("Ваша студия записи");
+    egui::TopBottomPanel::top("top").frame(egui::Frame::none().fill(egui::Color32::from_rgb(27, 33, 45)).inner_margin(egui::Margin::symmetric(14., 4.))).show(ctx, |ui| { ui.add_space(7.); ui.horizontal(|ui| {
+        ui.colored_label(egui::Color32::from_rgb(231, 235, 243), egui::RichText::new("NEXORA").strong().size(19.));
+        ui.colored_label(egui::Color32::from_rgb(125, 174, 255), egui::RichText::new("REC").strong().size(19.));
+        ui.separator(); ui.label(egui::RichText::new("Студия записи").color(egui::Color32::from_rgb(160, 170, 188)));
         ui.separator();
         let (state, color) = if self.paused.is_some() { ("ПАУЗА", egui::Color32::from_rgb(255, 193, 105)) }
             else if self.child.is_some() && self.started.is_none() { ("ПОДГОТОВКА", egui::Color32::from_rgb(255, 193, 105)) }
@@ -609,11 +610,17 @@ impl eframe::App for App {
             }
         }
         if self.updating { ui.label("Установка обновления…"); }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Мои записи").clicked() {
+                self.gallery_open = true;
+                self.gallery_refresh = Instant::now() - Duration::from_secs(10);
+            }
+        });
     }); ui.add_space(7.); });
     // The canvas remains central; scenes and sources are stacked on the left,
     // while mixer and recording controls sit below it, as in a studio layout.
-    egui::SidePanel::left("studio_sources").resizable(true).default_width(280.).min_width(220.).max_width(400.).show(ctx, |ui| {
-            ui.colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("СЦЕНЫ").strong());
+    egui::SidePanel::left("studio_sources").resizable(true).default_width(280.).min_width(220.).max_width(400.).frame(egui::Frame::none().fill(egui::Color32::from_rgb(26, 32, 43)).inner_margin(egui::Margin::same(12.))).show(ctx, |ui| {
+            ui.colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("СЦЕНЫ").strong().size(13.));
             egui::ScrollArea::vertical().id_source("scene_controls").max_height((ui.available_height() * 0.43).max(80.)).show(ui, |ui| {
             ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() && !self.restore_scene, |ui| {
                 let mut selected = None;
@@ -623,6 +630,7 @@ impl eframe::App for App {
                     self.save_scene(); let mut scene = self.scenes[self.scene_index].clone(); scene.name = format!("Сцена {}", self.scenes.len() + 1);
                     self.scenes.push(scene); self.select_scene(self.scenes.len() - 1); self.confirm_delete_scene = false;
                 }
+                egui::CollapsingHeader::new("Управление сценами").show(ui, |ui| {
                 if ui.add_enabled(self.scenes.len() < 64, egui::Button::new("Дублировать сцену")).clicked() {
                     self.save_scene(); let mut scene = self.scenes[self.scene_index].clone();
                     scene.name = format!("{} (копия)", scene.name.chars().take(119).collect::<String>());
@@ -641,12 +649,12 @@ impl eframe::App for App {
                 if ui.button("Переименовать сцену").clicked() {
                     let name = self.scene_name.trim(); if !name.is_empty() { self.scenes[self.scene_index].name = name.to_owned(); } else { self.status = "Введите название сцены.".into(); }
                 }
+                });
                 if let Some(error) = &self.scene_error { ui.colored_label(egui::Color32::YELLOW, error); }
-                else { ui.small("Сцены сохраняются автоматически. Доступ к экрану портал может запрашивать снова."); }
             });
             });
             ui.separator();
-            ui.colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("ИСТОЧНИКИ").strong());
+            ui.colored_label(egui::Color32::from_rgb(160, 178, 255), egui::RichText::new("ИСТОЧНИКИ").strong().size(13.));
             egui::ScrollArea::vertical().id_source("source_controls").max_height(ui.available_height()).show(ui, |ui| {
                 ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() && !self.updating, |ui| {
             ui.heading("Источник изображения");
@@ -687,9 +695,9 @@ impl eframe::App for App {
                 });
             });
     });
-    egui::TopBottomPanel::bottom("studio_panels").resizable(true).default_height(260.).min_height(180.).max_height(420.).show(ctx, |ui| {
+    egui::TopBottomPanel::bottom("studio_panels").resizable(true).default_height(235.).min_height(180.).max_height(420.).frame(egui::Frame::none().fill(egui::Color32::from_rgb(26, 32, 43)).inner_margin(egui::Margin::same(12.))).show(ctx, |ui| {
         ui.columns(2, |columns| {
-            columns[0].colored_label(egui::Color32::from_rgb(116, 220, 198), egui::RichText::new("МИКШЕР ЗВУКА").strong());
+            columns[0].colored_label(egui::Color32::from_rgb(116, 220, 198), egui::RichText::new("МИКШЕР ЗВУКА").strong().size(13.));
             egui::ScrollArea::vertical().id_source("mixer_controls").show(&mut columns[0], |ui| {
                 ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && self.finalizer.is_none() && !self.updating, |ui| {
             if self.sources.is_empty() && self.devices_task.is_none() {
@@ -709,24 +717,31 @@ impl eframe::App for App {
             ui.small("Если подходящее устройство не определилось, выберите его вручную перед включением источника.");
                 });
             });
-            columns[1].colored_label(egui::Color32::from_rgb(255, 173, 184), egui::RichText::new("УПРАВЛЕНИЕ").strong());
+            columns[1].colored_label(egui::Color32::from_rgb(255, 173, 184), egui::RichText::new("УПРАВЛЕНИЕ").strong().size(13.));
+            // Keep the primary action visible even when the options below are scrolled.
+            columns[1].horizontal(|ui| {
+        if self.pending_recording { ui.label("Подготовка: закрывается предыдущий предпросмотр…"); }
+        else if self.start_task.is_some() { ui.label("Подготовка записи…"); }
+        else if self.finalizer.is_some() { ui.label("Завершение записи…"); }
+        else if self.child.is_none() { if ui.add_enabled(!self.updating && self.devices_task.is_none(), egui::Button::new(egui::RichText::new(if self.stream { "Начать трансляцию" } else { "Начать запись" }).strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(72, 111, 190)).min_size(egui::vec2(180., 36.))).clicked() { self.start(); } }
+        else { ui.horizontal(|ui| { if ui.add_enabled(self.portal_status.is_none(), egui::Button::new(if self.paused.is_some() { "Продолжить" } else { "Пауза" })).clicked() { self.toggle_pause(); } if ui.add(egui::Button::new(egui::RichText::new("Остановить").strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(169, 65, 91))).clicked() { self.stop(); } }); }
+            });
+            columns[1].add_space(6.);
             egui::ScrollArea::vertical().id_source("record_controls").show(&mut columns[1], |ui| {
+        if self.portal_status.is_some() { ui.small("Пауза в записи через портал временно отключена: её синхронизация ещё не проверена."); }
+        if self.child.is_none() && !self.last_error.is_empty() {
+            ui.colored_label(egui::Color32::from_rgb(255, 150, 150), format!("Ошибка записи: {}", self.last_error));
+            ui.small("Подробности: «Диагностика записи» → «Открыть журнал записи». Журнал перезаписывается при следующем запуске.");
+        }
+        ui.separator();
+        egui::CollapsingHeader::new("Трансляция").show(ui, |ui| {
                 ui.add_enabled_ui(self.child.is_none() && self.start_task.is_none() && !self.pending_recording && !self.updating, |ui| {
                     ui.add_enabled_ui(env::var_os("WAYLAND_DISPLAY").is_none(), |ui| { ui.checkbox(&mut self.stream, "Трансляция RTMP (X11)"); });
                     if env::var_os("WAYLAND_DISPLAY").is_some() { ui.small("Трансляция на Wayland пока не поддерживается."); }
             if self.stream { ui.label("Адрес RTMP"); ui.text_edit_singleline(&mut self.url); ui.label("Ключ трансляции"); ui.add(egui::TextEdit::singleline(&mut self.key).password(true)); }
 
                 });
-        if self.pending_recording { ui.label("Подготовка: закрывается предыдущий предпросмотр…"); }
-        else if self.start_task.is_some() { ui.label("Подготовка записи…"); }
-        else if self.finalizer.is_some() { ui.label("Завершение записи…"); }
-        else if self.child.is_none() { if ui.add_enabled(!self.updating && self.devices_task.is_none(), egui::Button::new(egui::RichText::new(if self.stream { "Начать трансляцию" } else { "Начать запись" }).strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(88, 100, 219)).min_size(egui::vec2(180., 36.))).clicked() { self.start(); } }
-        else { ui.horizontal(|ui| { if ui.add_enabled(self.portal_status.is_none(), egui::Button::new(if self.paused.is_some() { "Продолжить" } else { "Пауза" })).clicked() { self.toggle_pause(); } if ui.add(egui::Button::new(egui::RichText::new("Остановить").strong().color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(169, 65, 91))).clicked() { self.stop(); } }); }
-        if self.portal_status.is_some() { ui.small("Пауза в записи через портал временно отключена: её синхронизация ещё не проверена."); }
-        if self.child.is_none() && !self.last_error.is_empty() {
-            ui.colored_label(egui::Color32::from_rgb(255, 150, 150), format!("Ошибка записи: {}", self.last_error));
-            ui.small("Подробности: «Диагностика записи» → «Открыть журнал записи». Журнал перезаписывается при следующем запуске.");
-        }
+        });
         ui.separator();
         egui::CollapsingHeader::new("Диагностика записи").show(ui, |ui| {
             let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
@@ -755,7 +770,8 @@ impl eframe::App for App {
             ui.label("Не вводите пароли и не открывайте личные данные во время трансляции. Пауза или отключение предпросмотра не гарантируют приватность.");
             ui.label("Чтобы не показывать личные данные, остановите трансляцию до их открытия.");
         });
-        ui.separator(); ui.heading("Мгновенный повтор");
+        ui.separator();
+        egui::CollapsingHeader::new("Мгновенный повтор").show(ui, |ui| {
         ui.small("Сохраняются завершённые фрагменты; при изменении фрагмента во время копирования повторите сохранение.");
         ui.horizontal(|ui| { ui.selectable_value(&mut self.replay_seconds, 30, "30 секунд"); ui.selectable_value(&mut self.replay_seconds, 60, "60 секунд"); });
         let portal_replay_unavailable = env::var_os("WAYLAND_DISPLAY").is_some() && !self.wayland_legacy;
@@ -775,6 +791,7 @@ impl eframe::App for App {
                 if ui.add_enabled(!self.replay_saving.load(Ordering::Acquire), egui::Button::new("Выключить буфер")).clicked() { self.stop_replay(); }
             });
         }
+        });
                 ui.label(&self.status);
             });
         });
@@ -796,17 +813,20 @@ impl eframe::App for App {
         }
     }
     egui::CentralPanel::default().show(ctx, |ui| {
-        ui.horizontal(|ui| { ui.heading("Предпросмотр"); ui.label("  Рабочее пространство"); });
+        ui.horizontal(|ui| {
+            ui.heading("Предпросмотр");
+            ui.label(egui::RichText::new("Рабочая область").color(egui::Color32::from_rgb(145, 155, 173)));
+        });
         ui.add_space(6.);
         if self.stream && self.child.is_some() {
             ui.colored_label(egui::Color32::from_rgb(255, 193, 105), "Внимание: экран транслируется. Защитный экран пока недоступен.");
         }
         // Keep the canvas centered and as large as the available space allows,
-        // while leaving room for status, timing and the recordings expander.
-        let canvas_height = (ui.available_height() - 105.).max(100.).min(ui.available_width() * 9. / 16.);
+        // while leaving room for recording status and timing.
+        let canvas_height = (ui.available_height() - 75.).max(100.).min(ui.available_width() * 9. / 16.);
         let canvas_width = canvas_height * 16. / 9.;
         ui.vertical_centered(|ui| {
-            egui::Frame::none().fill(egui::Color32::from_rgb(10, 15, 28)).rounding(6.).show(ui, |ui| {
+            egui::Frame::none().fill(egui::Color32::from_rgb(10, 13, 20)).rounding(10.).show(ui, |ui| {
                 ui.set_min_size(egui::vec2(canvas_width, canvas_height));
                 ui.set_max_width(canvas_width);
                 if let Some(texture) = &self.preview_texture {
@@ -830,23 +850,32 @@ impl eframe::App for App {
             else { ui.label("Частота записи: измерение…"); }
         } }
         if let Some(started) = self.started { let elapsed = self.paused.map(|p| p.duration_since(started)).unwrap_or_else(|| started.elapsed()).saturating_sub(self.paused_total); let s = elapsed.as_secs(); ui.heading(format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)); if self.output.is_some() { ui.label(format!("Размер: {:.1} МиБ", self.output_size as f64 / 1_048_576.)); } }
-        ui.label(&self.status); ui.separator();
-        egui::CollapsingHeader::new("Мои записи").show(ui, |ui| {
+        ui.label(&self.status);
+    });
+    // Keep the recordings library out of the canvas; it is available from
+    // the top bar without interrupting a recording.
+    let mut gallery_open = self.gallery_open;
+    egui::Window::new("Мои записи").open(&mut gallery_open).default_width(620.).default_height(380.).show(ctx, |ui| {
+        ui.label(egui::RichText::new("Ваши сохранённые записи").strong().size(18.));
+        ui.add_space(4.);
         ui.label(self.directory.display().to_string());
         if ui.button("Открыть папку записей").clicked() {
             if self.studio_children.len() >= 16 { self.status = "Слишком много запущенных внешних приложений.".into(); }
             else { match Command::new("xdg-open").arg(&self.directory).spawn() { Ok(child) => self.studio_children.push(child), Err(e) => self.status = format!("Не удалось открыть папку: {e}") } }
+        }
+        if self.gallery.is_empty() {
+            ui.label(if self.gallery_task.is_some() { "Загружаем записи…" } else { "В этой папке пока нет записей." });
         }
         ui.horizontal(|ui| {
             if self.gallery_before.is_some() && ui.add_enabled(self.gallery_task.is_none(), egui::Button::new("К началу списка")).clicked() { self.gallery_before = None; self.gallery_refresh = Instant::now() - Duration::from_secs(10); }
             if self.gallery_truncated && ui.add_enabled(self.gallery_task.is_none(), egui::Button::new("Следующие записи")).clicked() { self.gallery_before = self.gallery.last().cloned(); self.gallery_refresh = Instant::now() - Duration::from_secs(10); }
         });
             let row_height = ui.spacing().interact_size.y;
-            egui::ScrollArea::vertical().max_height(150.).show_rows(ui, row_height, self.gallery.len(), |ui, rows| {
+            egui::ScrollArea::vertical().max_height(300.).show_rows(ui, row_height, self.gallery.len(), |ui, rows| {
                 for path in &self.gallery[rows] { ui.horizontal(|ui| { ui.label(path.file_name().unwrap_or_default().to_string_lossy()); if ui.button("В монтаж (NexoraStudio)").clicked() { if self.studio_children.len() >= 16 { self.status = "Слишком много запущенных экземпляров NexoraStudio.".into(); } else { let local = home().join("Nexora/Bin/nexora-studio"); let result = if local.exists() { Command::new(local).arg(path).spawn() } else { Command::new("nexora-studio").arg(path).spawn() }; match result { Ok(child) => self.studio_children.push(child), Err(e) => self.status = format!("Не удалось открыть NexoraStudio: {e}") } } } }); }
             });
-        });
     });
+    self.gallery_open = gallery_open;
  }
 }
 // The window icon is generated in memory; it is available even without an icon theme.
@@ -877,18 +906,23 @@ fn main() -> eframe::Result<()> {
         }
         egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular); cc.egui_ctx.set_fonts(fonts);
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(19, 24, 42);
-        visuals.window_fill = egui::Color32::from_rgb(27, 33, 55);
-        visuals.extreme_bg_color = egui::Color32::from_rgb(12, 17, 31);
-        visuals.faint_bg_color = egui::Color32::from_rgb(32, 39, 62);
-        visuals.selection.bg_fill = egui::Color32::from_rgb(83, 99, 190);
-        visuals.hyperlink_color = egui::Color32::from_rgb(153, 179, 255);
-        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(42, 50, 78);
-        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(42, 50, 78);
-        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(69, 80, 128);
-        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(69, 80, 128);
-        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(88, 100, 185);
-        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(88, 100, 185);
+        visuals.panel_fill = egui::Color32::from_rgb(22, 27, 37);
+        visuals.window_fill = egui::Color32::from_rgb(30, 36, 48);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(14, 18, 26);
+        visuals.faint_bg_color = egui::Color32::from_rgb(34, 41, 54);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(65, 98, 162);
+        visuals.hyperlink_color = egui::Color32::from_rgb(140, 184, 255);
+        visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(39, 47, 61);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(39, 47, 61);
+        visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(52, 65, 86);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(52, 65, 86);
+        visuals.widgets.active.weak_bg_fill = egui::Color32::from_rgb(66, 94, 143);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(66, 94, 143);
+        visuals.widgets.inactive.rounding = egui::Rounding::same(6.);
+        visuals.widgets.hovered.rounding = egui::Rounding::same(6.);
+        visuals.widgets.active.rounding = egui::Rounding::same(6.);
+        visuals.widgets.noninteractive.rounding = egui::Rounding::same(6.);
+        visuals.window_rounding = egui::Rounding::same(10.);
         visuals.slider_trailing_fill = true;
         cc.egui_ctx.set_visuals(visuals);
         // Use logical points so KDE's display scaling still applies normally.
