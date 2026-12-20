@@ -7,7 +7,7 @@ enum Mode { Screen, Region, Camera, Audio }
 struct App {
     mode: Mode, sources: Vec<String>, desktop: usize, mic: usize,
     desktop_on: bool, mic_on: bool, denoise: bool, desktop_volume: f32, mic_volume: f32,
-    child: Option<Child>, started: Option<Instant>, output: Option<PathBuf>,
+    child: Option<Child>, capture_child: Option<Child>, started: Option<Instant>, output: Option<PathBuf>,
     status: String, directory: PathBuf, stream: bool, url: String, key: String,
     paused: Option<Instant>, paused_total: Duration,
     preview: Option<Preview>, preview_texture: Option<egui::TextureHandle>, preview_error: String,
@@ -40,7 +40,7 @@ impl Default for App {
         Self { preview, preview_texture: None, preview_error, paused: None, paused_total: Duration::ZERO,
             meters: [None, None], meter_names: [String::new(), String::new()], replay: None, replay_seconds: 30,
             replay_result: Arc::new(Mutex::new(None)), update_available, update_result: Arc::new(Mutex::new(None)), updating: false, source_dir,
-            mode: Mode::Screen, sources, desktop, mic, desktop_on: true, mic_on: false, denoise: false, desktop_volume: 1., mic_volume: 1., child: None, started: None, output: None, status: "Готово к работе".into(), directory: home().join("Nexora/Media/Recordings"), stream: false, url: String::new(), key: String::new() }
+            mode: Mode::Screen, sources, desktop, mic, capture_child: None, desktop_on: true, mic_on: false, denoise: false, desktop_volume: 1., mic_volume: 1., child: None, started: None, output: None, status: "Готово к работе".into(), directory: home().join("Nexora/Media/Recordings"), stream: false, url: String::new(), key: String::new() }
     }
 }
 impl App {
@@ -51,17 +51,14 @@ impl App {
         let output = self.directory.join(format!("Запись-{timestamp}.{}", if self.mode == Mode::Audio { "mka" } else { "mkv" }));
         let wayland = env::var_os("WAYLAND_DISPLAY").is_some();
         if self.mode != Mode::Audio && wayland {
-            if self.mode != Mode::Screen || self.stream || self.mic_on || self.desktop_volume != 1. || self.denoise {
-                return Err("В Wayland пока доступна только запись всего экрана без стрима и обработки звука. Для остальных режимов используйте X11.".into());
+            if self.mode != Mode::Screen || self.stream {
+                return Err("В Wayland поддерживается только запись всего экрана без трансляции.".into());
             }
-            if !exists("wf-recorder") { return Err("Для записи Wayland установите wf-recorder.".into()); }
-            let mut cmd = Command::new("wf-recorder");
-            cmd.args(["-f"]).arg(&output).args(["-r", "60"]);
-            if self.desktop_on {
-                let source = self.sources.get(self.desktop).ok_or("Источник системного звука не найден")?;
-                cmd.arg(format!("--audio={source}"));
-            }
-            self.child = Some(cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Не удалось запустить wf-recorder: {e}"))?);
+            let desktop = if self.desktop_on { Some((self.sources.get(self.desktop).ok_or("Источник системного звука не найден")?.as_str(), self.desktop_volume, false)) } else { None };
+            let mic = if self.mic_on { Some((self.sources.get(self.mic).ok_or("Источник микрофона не найден")?.as_str(), self.mic_volume, self.denoise)) } else { None };
+            let (capture, encoder) = start_wayland_recording(&output, desktop, mic, &self.directory)?;
+            self.capture_child = Some(capture);
+            self.child = Some(encoder);
         } else {
             let mut cmd = Command::new("ffmpeg");
             cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
@@ -124,13 +121,19 @@ impl App {
     fn toggle_pause(&mut self) {
         if let Some(child) = &self.child {
             let action = if self.paused.is_some() { "CONT" } else { "STOP" };
-            match signal(child, action) {
+            let capture_result = self.capture_child.as_ref().map(|capture| signal(capture, action)).unwrap_or(Ok(()));
+            match capture_result.and_then(|_| signal(child, action)) {
                 Ok(()) => if let Some(since) = self.paused.take() { self.paused_total += since.elapsed(); self.status = "Запись продолжена".into(); } else { self.paused = Some(Instant::now()); self.status = "Запись приостановлена".into(); },
                 Err(e) => self.status = e,
             }
         }
     }
     fn stop(&mut self) {
+        if let Some(mut capture) = self.capture_child.take() {
+            if self.paused.is_some() { let _ = signal(&capture, "CONT"); }
+            let _ = signal(&capture, "INT");
+            thread::spawn(move || { let _ = capture.wait(); });
+        }
         if let Some(mut child) = self.child.take() {
             if self.paused.take().is_some() { let _ = signal(&child, "CONT"); }
             if let Some(mut input) = child.stdin.take() { use std::io::Write; let _ = input.write_all(b"q\n"); }
@@ -144,7 +147,7 @@ impl App {
 impl Drop for App { fn drop(&mut self) { if self.child.is_some() { self.stop(); } } }
 impl eframe::App for App {
  fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-    if let Some(child) = &mut self.child { if let Ok(Some(status)) = child.try_wait() { self.status = format!("Процесс завершён: {status}. Подробности: nexora-rec.log в папке записей."); self.child = None; self.started = None; } }
+    if let Some(child) = &mut self.child { if let Ok(Some(status)) = child.try_wait() { self.status = format!("Процесс завершён: {status}. Подробности: nexora-rec.log в папке записей."); self.child = None; self.started = None; if let Some(mut capture) = self.capture_child.take() { terminate(&mut capture); } } }
     ctx.request_repaint_after(Duration::from_millis(100));
     for (index, selected, enabled) in [(0, self.desktop, self.desktop_on), (1, self.mic, self.mic_on)] {
         let name = if enabled { self.sources.get(selected).cloned().unwrap_or_default() } else { String::new() };
@@ -159,7 +162,7 @@ impl eframe::App for App {
     }
     if let Some(message) = self.replay_result.lock().ok().and_then(|mut r| r.take()) { self.status = message; }
     if let Some(message) = self.update_result.lock().ok().and_then(|mut r| r.take()) { self.status = message; self.updating = false; }
-    if let Some(replay) = &mut self.replay { if let Ok(Some(code)) = replay.child.try_wait() { self.status = format!("Буфер повтора остановлен: {code}"); self.replay = None; } }
+    if let Some(replay) = &mut self.replay { if let Ok(Some(code)) = replay.child.try_wait() { self.status = format!("Буфер повтора остановлен: {code}. См. nexora-replay.log и nexora-wayland.log в папке записей"); self.replay = None; } }
     if let Some(preview) = &mut self.preview {
         let frame = preview.frame.lock().ok().and_then(|mut frame| frame.take());
         if let Some(frame) = frame {
@@ -167,7 +170,8 @@ impl eframe::App for App {
             if let Some(texture) = &mut self.preview_texture { texture.set(image, egui::TextureOptions::LINEAR); }
             else { self.preview_texture = Some(ctx.load_texture("preview", image, egui::TextureOptions::LINEAR)); }
         }
-        if let Ok(Some(code)) = preview.child.try_wait() { self.preview_error = format!("Предпросмотр завершён: {code}"); self.preview = None; self.preview_texture = None; }
+        if let Some(message) = preview.error.lock().ok().and_then(|mut e| e.take()) { self.preview_error = message; }
+        if let Some(child) = &mut preview.child { if let Ok(Some(code)) = child.try_wait() { self.preview_error = format!("Предпросмотр завершён: {code}"); self.preview = None; self.preview_texture = None; } }
     }
     egui::TopBottomPanel::top("top").show(ctx, |ui| { ui.horizontal(|ui| { ui.heading("NexoraRec"); ui.separator(); ui.label("Запись экрана и звука");
         if self.update_available.load(Ordering::Relaxed) && !self.updating {
@@ -202,7 +206,7 @@ impl eframe::App for App {
     });
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.heading("Студия записи");
-        if let Some(texture) = &self.preview_texture { let width = ui.available_width().min(640.); ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(width, width * 360. / 640.))); ui.small("Предпросмотр всего экрана X11"); }
+        if let Some(texture) = &self.preview_texture { let width = ui.available_width().min(640.); ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(width, width * 360. / 640.))); ui.small(if env::var_os("WAYLAND_DISPLAY").is_some() { "Предпросмотр Wayland: снимки экрана" } else { "Предпросмотр всего экрана X11" }); }
         else { ui.label(if self.preview_error.is_empty() { "Ожидание изображения…" } else { &self.preview_error }); if self.preview.is_none() && ui.button("Повторить предпросмотр").clicked() { match Preview::start() { Ok(p) => { self.preview = Some(p); self.preview_error.clear(); }, Err(e) => self.preview_error = e } } }
         ui.add_space(12.);
         if let Some(started) = self.started { let elapsed = self.paused.map(|p| p.duration_since(started)).unwrap_or_else(|| started.elapsed()).saturating_sub(self.paused_total); let s = elapsed.as_secs(); ui.heading(format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)); if let Some(path) = &self.output { if let Ok(m) = fs::metadata(path) { ui.label(format!("Размер: {:.1} МиБ", m.len() as f64 / 1_048_576.)); } } }
@@ -211,7 +215,7 @@ impl eframe::App for App {
         ui.separator(); ui.heading("Мгновенный повтор");
         ui.horizontal(|ui| { ui.selectable_value(&mut self.replay_seconds, 30, "30 секунд"); ui.selectable_value(&mut self.replay_seconds, 60, "60 секунд"); });
         if self.replay.is_none() {
-            if ui.button("Включить буфер повтора (X11)").clicked() { match Replay::start(if self.desktop_on { self.sources.get(self.desktop).map(String::as_str) } else { None }) { Ok(r) => { self.replay = Some(r); self.status = "Буфер повтора запущен; первые готовые сегменты появятся через несколько секунд.".into(); }, Err(e) => self.status = e } }
+            if ui.button("Включить буфер повтора").clicked() { match Replay::start(if self.desktop_on { self.sources.get(self.desktop).map(|s| (s.as_str(), self.desktop_volume, false)) } else { None }, if self.mic_on { self.sources.get(self.mic).map(|s| (s.as_str(), self.mic_volume, self.denoise)) } else { None }) { Ok(r) => { self.replay = Some(r); self.status = "Буфер повтора запущен; первые готовые сегменты появятся через несколько секунд.".into(); }, Err(e) => self.status = e } }
         } else {
             ui.horizontal(|ui| {
                 if ui.button("Сохранить повтор").clicked() { if let Some(replay) = &self.replay { replay.save(self.replay_seconds, self.directory.clone(), self.replay_result.clone()); self.status = "Сохранение повтора…".into(); } }
@@ -256,24 +260,69 @@ fn x11_input(cmd: &mut Command, fps: &str) -> Result<(), String> {
     cmd.args(["-f", "x11grab", "-framerate", fps, "-video_size", &format!("{width}x{height}"), "-i", &display]);
     Ok(())
 }
-struct Preview { child: Child, frame: Arc<Mutex<Option<Vec<u8>>>> }
+struct Preview { child: Option<Child>, frame: Arc<Mutex<Option<Vec<u8>>>>, stop: Arc<AtomicBool>, error: Arc<Mutex<Option<String>>> }
 impl Preview {
     fn start() -> Result<Self, String> {
+        let frame = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None));
+        if env::var_os("WAYLAND_DISPLAY").is_some() {
+            let tools: Vec<&str> = ["spectacle", "grim"].into_iter().filter(|tool| exists(tool)).collect();
+            if tools.is_empty() { return Err("Для предпросмотра Wayland установите spectacle или grim.".into()); }
+            let dest = frame.clone(); let stopped = stop.clone(); let errors = error.clone();
+            thread::spawn(move || {
+                let path = env::temp_dir().join(format!("nexora-preview-{}.png", std::process::id()));
+                while !stopped.load(Ordering::Relaxed) {
+                    let mut success = false;
+                    for tool in &tools {
+                        let _ = fs::remove_file(&path);
+                        let mut command = Command::new(tool);
+                        if *tool == "spectacle" { command.args(["-b", "-n", "-f", "-o"]).arg(&path); }
+                        else { command.arg(&path); }
+                        let child = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                        if let Ok(mut child) = child {
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            loop {
+                                if stopped.load(Ordering::Relaxed) || Instant::now() >= deadline { terminate(&mut child); break; }
+                                match child.try_wait() {
+                                    Ok(Some(status)) => { success = status.success(); break; }
+                                    Ok(None) => thread::sleep(Duration::from_millis(50)),
+                                    Err(_) => { terminate(&mut child); break; }
+                                }
+                            }
+                        }
+                        if success {
+                            if let Ok(image) = image::open(&path) {
+                                let pixels = image.resize_exact(640, 360, image::imageops::FilterType::Triangle).to_rgba8().into_raw();
+                                if let Ok(mut slot) = dest.lock() { *slot = Some(pixels); }
+                                break;
+                            }
+                            success = false;
+                        }
+                    }
+                    let _ = fs::remove_file(&path);
+                    if !success { if let Ok(mut e) = errors.lock() { *e = Some("Не удалось получить снимок Wayland. Проверьте разрешение захвата экрана.".into()); } }
+                    for _ in 0..10 { if stopped.load(Ordering::Relaxed) { break; } thread::sleep(Duration::from_millis(100)); }
+                }
+                let _ = fs::remove_file(path);
+            });
+            return Ok(Self { child: None, frame, stop, error });
+        }
         let mut cmd = Command::new("ffmpeg"); cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
         x11_input(&mut cmd, "10")?;
         cmd.args(["-an", "-vf", "scale=640:360", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
         let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("Не удалось запустить предпросмотр: {e}"))?;
         let mut stdout = child.stdout.take().ok_or("Нет потока предпросмотра")?;
-        let frame = Arc::new(Mutex::new(None)); let dest = frame.clone();
+        let dest = frame.clone();
         thread::spawn(move || loop {
             let mut bytes = vec![0; 640 * 360 * 4];
             if stdout.read_exact(&mut bytes).is_err() { break; }
             if let Ok(mut slot) = dest.lock() { *slot = Some(bytes); } else { break; }
         });
-        Ok(Self { child, frame })
+        Ok(Self { child: Some(child), frame, stop, error })
     }
 }
-impl Drop for Preview { fn drop(&mut self) { terminate(&mut self.child); } }
+impl Drop for Preview { fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); if let Some(child) = &mut self.child { terminate(child); } } }
 struct Meter { child: Child, peak: Arc<AtomicU32> }
 impl Meter {
     fn start(source: &str) -> Result<Self, String> {
@@ -300,18 +349,27 @@ fn meter_ui(ui: &mut egui::Ui, meter: Option<&Meter>, volume: f32) {
     let color = if db > -3. { egui::Color32::RED } else if db > -12. { egui::Color32::YELLOW } else { egui::Color32::GREEN };
     ui.add(egui::ProgressBar::new(fraction).fill(color).text(format!("{db:.0} дБ")));
 }
-struct Replay { child: Child, dir: PathBuf, lock: Arc<Mutex<()>> }
+struct Replay { child: Child, capture: Option<Child>, dir: PathBuf, lock: Arc<Mutex<()>> }
 impl Replay {
-    fn start(audio: Option<&str>) -> Result<Self, String> {
+    fn start(desktop: Option<(&str, f32, bool)>, mic: Option<(&str, f32, bool)>) -> Result<Self, String> {
         let dir = env::temp_dir().join(format!("nexora_replay_{}_{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()));
-        let mut cmd = Command::new("ffmpeg"); cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]); x11_input(&mut cmd, "30")?;
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        if let Some(source) = audio { cmd.args(["-f", "pulse", "-i", source, "-c:a", "aac", "-b:a", "192k"]); } else { cmd.arg("-an"); }
-        // Force independently decodable segments and keep more than 60 seconds, excluding the file being written.
+        let mut cmd = Command::new("ffmpeg"); cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+        let mut capture = if env::var_os("WAYLAND_DISPLAY").is_some() {
+            let mut capture = start_wayland_capture(30, &home().join("Nexora/Media/Recordings"))?;
+            let pipe = capture.stdout.take().ok_or("Нет потока захвата Wayland")?;
+            cmd.stdin(Stdio::from(pipe)).args(["-f", "matroska", "-i", "pipe:0"]);
+            Some(capture)
+        } else { x11_input(&mut cmd, "30")?; cmd.stdin(Stdio::null()); None };
+        if let Err(e) = fs::create_dir_all(&dir) { if let Some(child) = &mut capture { terminate(child); } return Err(e.to_string()); }
+        add_mixed_audio(&mut cmd, desktop, mic);
+        // Force independently decodable segments and keep more than 60 seconds.
         cmd.args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*5)", "-f", "segment", "-segment_time", "5", "-segment_wrap", "14", "-reset_timestamps", "1"])
             .arg(dir.join("segment_%02d.ts"));
-        let child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Не удалось запустить буфер: {e}"))?;
-        Ok(Self { child, dir, lock: Arc::new(Mutex::new(())) })
+        let logdir = home().join("Nexora/Media/Recordings");
+        let log = fs::File::create(logdir.join("nexora-replay.log")).ok();
+        cmd.stdout(Stdio::null()).stderr(log.map(Stdio::from).unwrap_or_else(Stdio::null));
+        let child = match cmd.spawn() { Ok(child) => child, Err(e) => { if let Some(child) = &mut capture { terminate(child); } let _ = fs::remove_dir_all(&dir); return Err(format!("Не удалось запустить буфер: {e}")); } };
+        Ok(Self { child, capture, dir, lock: Arc::new(Mutex::new(())) })
     }
     fn save(&self, seconds: usize, target: PathBuf, result: Arc<Mutex<Option<String>>>) {
         let dir = self.dir.clone(); let lock = self.lock.clone();
@@ -345,7 +403,7 @@ impl Replay {
         });
     }
 }
-impl Drop for Replay { fn drop(&mut self) { terminate(&mut self.child); if let Ok(_guard) = self.lock.lock() { let _ = fs::remove_dir_all(&self.dir); } } }
+impl Drop for Replay { fn drop(&mut self) { if let Some(capture) = &mut self.capture { terminate(capture); } terminate(&mut self.child); if let Ok(_guard) = self.lock.lock() { let _ = fs::remove_dir_all(&self.dir); } } }
 
 fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     Command::new("git").current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").args(args).output().map_err(|e| format!("Не удалось запустить git: {e}"))
@@ -388,4 +446,45 @@ fn run_update(dir: PathBuf, result: Arc<Mutex<Option<String>>>) {
         })();
         if let Err(error) = update { if let Ok(mut slot) = result.lock() { *slot = Some(error); } }
     });
+}
+
+// Both screen and microphone inputs use PulseAudio's PipeWire compatibility layer.
+fn add_mixed_audio(cmd: &mut Command, desktop: Option<(&str, f32, bool)>, mic: Option<(&str, f32, bool)>) {
+    let mut filters = Vec::new();
+    for (index, (source, volume, denoise)) in [desktop, mic].into_iter().flatten().enumerate() {
+        cmd.args(["-thread_queue_size", "1024", "-f", "pulse", "-i", source]);
+        filters.push(format!("[{}:a]{}volume={}[a{}]", index + 1, if denoise { "afftdn," } else { "" }, volume, index));
+    }
+    let count = filters.len();
+    if count == 2 { filters.push("[a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]".into()); }
+    if count > 0 {
+        cmd.args(["-filter_complex", &filters.join(";"), "-map", "0:v:0", "-map", if count == 2 { "[aout]" } else { "[a0]" }, "-c:a", "aac", "-b:a", "192k"]);
+    } else { cmd.args(["-map", "0:v:0", "-an"]); }
+}
+fn start_wayland_capture(fps: u32, logdir: &Path) -> Result<Child, String> {
+    if !exists("wf-recorder") { return Err("Для этого способа записи Wayland требуется wf-recorder.".into()); }
+    fs::create_dir_all(logdir).map_err(|e| e.to_string())?;
+    let outputs = Command::new("wf-recorder").arg("-L").output().map_err(|e| e.to_string())?;
+    if !outputs.status.success() {
+        return Err("Композитор не поддерживает захват wf-recorder (wlr-screencopy). В KDE Plasma необходим захват через портал PipeWire, который пока не реализован.".into());
+    }
+    let text = String::from_utf8_lossy(&outputs.stdout);
+    let output = text.lines().find_map(|line| line.split_once("Name: ").map(|(_, name)| name.split_whitespace().next().unwrap_or(""))).filter(|s| !s.is_empty());
+    let mut cmd = Command::new("wf-recorder");
+    cmd.args(["-y", "-m", "matroska", "-c", "libx264", "-f", "pipe:1", "-r", &fps.to_string()]);
+    if let Some(output) = output { cmd.args(["-o", output]); }
+    let log = fs::File::create(logdir.join("nexora-wayland.log")).map_err(|e| e.to_string())?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::from(log)).spawn().map_err(|e| format!("Не удалось запустить wf-recorder: {e}"))
+}
+fn start_wayland_recording(output: &Path, desktop: Option<(&str, f32, bool)>, mic: Option<(&str, f32, bool)>, logdir: &Path) -> Result<(Child, Child), String> {
+    let mut capture = start_wayland_capture(60, logdir)?;
+    let pipe = capture.stdout.take().ok_or("Нет потока захвата Wayland")?;
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "matroska", "-i", "pipe:0"])
+        .stdin(Stdio::from(pipe)).stdout(Stdio::null());
+    add_mixed_audio(&mut cmd, desktop, mic);
+    cmd.args(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]).arg(output);
+    let log = match fs::File::create(logdir.join("nexora-rec.log")) { Ok(log) => log, Err(e) => { terminate(&mut capture); return Err(e.to_string()); } };
+    cmd.stderr(Stdio::from(log));
+    match cmd.spawn() { Ok(child) => Ok((capture, child)), Err(e) => { terminate(&mut capture); Err(format!("Не удалось запустить ffmpeg: {e}")) } }
 }
