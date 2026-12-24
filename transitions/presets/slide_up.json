@@ -1,0 +1,9 @@
+{
+  "id": "slide_up",
+  "name": "Слайд вверх",
+  "description": "Первый кадр уезжает вверх, второй выезжает снизу.",
+  "category": "push",
+  "duration": 0.8,
+  "easing": "ease_in_out_cubic",
+  "filter": "color=c=black:s={W}x{H}:r={FPS}:d={D}[bg];[bg][a]overlay=x=0:y='-main_h*{E_t}':shortest=1[ba];[ba][b]overlay=x=0:y='main_h*(1-{E_t})':shortest=1,format=yuv420p[v]"
+}

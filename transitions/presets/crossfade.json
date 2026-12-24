@@ -1,0 +1,9 @@
+{
+  "id": "crossfade",
+  "name": "Кроссфейд",
+  "description": "Мягкое растворение первого кадра во второй с плавной кривой ease-in-out.",
+  "category": "dissolve",
+  "duration": 1.0,
+  "easing": "ease_in_out_cubic",
+  "filter": "[a][b]blend=all_expr='A*(1-{E_T})+B*{E_T}'[v]"
+}

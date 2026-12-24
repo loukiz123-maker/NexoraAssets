@@ -1,0 +1,9 @@
+{
+  "id": "blur_dissolve",
+  "name": "Растворение через размытие",
+  "description": "Оба кадра размываются к середине перехода и растворяются друг в друга.",
+  "category": "dissolve",
+  "duration": 1.2,
+  "easing": "ease_in_out_sine",
+  "filter": "[a]split=2[a1][a2];[b]split=2[b1][b2];[a2]gblur=sigma=12[ab];[b2]gblur=sigma=12[bb];[a1][ab]blend=all_expr='A*(1-{K_T})+B*{K_T}'[am];[b1][bb]blend=all_expr='A*(1-{K_T})+B*{K_T}'[bm];[am][bm]blend=all_expr='A*(1-{E_T})+B*{E_T}'[v]"
+}

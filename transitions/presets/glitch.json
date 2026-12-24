@@ -1,0 +1,12 @@
+{
+  "id": "glitch",
+  "name": "Глитч",
+  "description": "Кроссфейд с короткими горизонтальными сдвигами полос и цветовым рассогласованием каналов.",
+  "category": "glitch",
+  "duration": 0.5,
+  "easing": "linear",
+  "vars": {
+    "S": "W*0.012*sin(PI*{E_T})*(2*abs(mod(sin(floor(Y/23)*12.9898+floor(T*24)*78.233)*43758.5453,1))-1)"
+  },
+  "filter": "[a][b]blend=all_expr='A*(1-{E_T})+B*{E_T}'[m];[m]geq=lum='lum(X+{S},Y)':cb='cb(X-{S},Y)':cr='cr(X,Y)'[v]"
+}

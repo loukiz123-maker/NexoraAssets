@@ -1,0 +1,9 @@
+{
+  "id": "whip_pan",
+  "name": "Вип-пан",
+  "description": "Быстрая горизонтальная панорама: слайд влево с горизонтальным размытием в движении в середине перехода.",
+  "category": "motion",
+  "duration": 0.4,
+  "easing": "ease_in_out_cubic",
+  "filter": "color=c=black:s={W}x{H}:r={FPS}:d={D}[bg];[bg][a]overlay=x='-main_w*{E_t}':y=0:shortest=1[ba];[ba][b]overlay=x='main_w*(1-{E_t})':y=0:shortest=1[s];[s]split=2[s1][s2];[s2]avgblur=sizeX=81:sizeY=1[sb];[s1][sb]blend=all_expr='A*(1-{K_T})+B*{K_T}',format=yuv420p[v]"
+}

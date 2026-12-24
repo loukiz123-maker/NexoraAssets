@@ -1,0 +1,9 @@
+{
+  "id": "zoom_punch",
+  "name": "Зум-удар",
+  "description": "Первый кадр резко наезжает и гаснет, второй отъезжает из лёгкого приближения в норму.",
+  "category": "zoom",
+  "duration": 0.6,
+  "easing": "ease_in_out_cubic",
+  "filter": "[a]scale=w='2*trunc(iw*(1+0.2*{E_t})/2)':h='2*trunc(ih*(1+0.2*{E_t})/2)':eval=frame,crop={W}:{H}[az];[b]scale=w='2*trunc(iw*(1.15-0.15*{E_t})/2)':h='2*trunc(ih*(1.15-0.15*{E_t})/2)':eval=frame,crop={W}:{H}[bz];[az][bz]blend=all_expr='A*(1-{E_T})+B*{E_T}'[v]"
+}

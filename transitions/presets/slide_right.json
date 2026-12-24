@@ -1,0 +1,9 @@
+{
+  "id": "slide_right",
+  "name": "Слайд вправо",
+  "description": "Первый кадр уезжает вправо, второй въезжает слева.",
+  "category": "push",
+  "duration": 0.8,
+  "easing": "ease_in_out_cubic",
+  "filter": "color=c=black:s={W}x{H}:r={FPS}:d={D}[bg];[bg][a]overlay=x='main_w*{E_t}':y=0:shortest=1[ba];[ba][b]overlay=x='-main_w*(1-{E_t})':y=0:shortest=1,format=yuv420p[v]"
+}

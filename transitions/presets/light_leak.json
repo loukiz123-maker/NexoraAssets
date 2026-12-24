@@ -1,0 +1,13 @@
+{
+  "id": "light_leak",
+  "name": "Световая засветка",
+  "description": "Тёплая световая утечка проходит через кадр по экрану; кроссфейд идёт под ней.",
+  "category": "light",
+  "duration": 1.5,
+  "easing": "ease_in_out_sine",
+  "vars": {
+    "G": "exp(-pow(X-W*(1.3-1.6*{E_T}),2)/(2*pow(W*0.22,2)))",
+    "KL": "0.6*{K_T}"
+  },
+  "filter": "[a][b]blend=all_expr='A*(1-{E_T})+B*{E_T}'[m];[m]geq=lum='lum(X,Y)+{KL}*{G}*(255-lum(X,Y))':cb='cb(X,Y)+{KL}*{G}*(100-cb(X,Y))':cr='cr(X,Y)+{KL}*{G}*(170-cr(X,Y))'[v]"
+}
